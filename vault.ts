@@ -1,0 +1,226 @@
+import {
+  mkdirSync,
+  readFileSync,
+  renameSync,
+  writeFileSync,
+  unlinkSync,
+} from "node:fs";
+import { randomUUID } from "node:crypto";
+import { dirname, join } from "node:path";
+import { sourceTitle, type Member, type Run, type Source } from "./contract";
+
+export function slug(title: string) {
+  return (
+    title
+      .normalize("NFKD")
+      .replace(/[^a-zA-Z0-9]+/g, "-")
+      .replace(/^-|-$/g, "")
+      .slice(0, 50)
+      .toLowerCase() || "research"
+  );
+}
+
+function writeNote(path: string, content: string) {
+  try {
+    if (readFileSync(path, "utf8") === content) return;
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+  }
+  mkdirSync(dirname(path), { recursive: true });
+  const tmp = path + "." + randomUUID() + ".tmp";
+  try {
+    writeFileSync(tmp, content, { flag: "wx" });
+    renameSync(tmp, path);
+  } finally {
+    try {
+      unlinkSync(tmp);
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+    }
+  }
+}
+
+// Keep captured page text inert in Obsidian (including wiki embeds and HTML).
+function plain(value: string) {
+  return value
+    .replace(/[&<>]/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;" })[c]!)
+    .replace(/([\\`*_{}\[\]()#!|~^=$%])/g, "\\$1")
+    .split(/\r?\n/)
+    .map((s) => s.trim())
+    .join(" ");
+}
+function link(path: string, label: string) {
+  return (
+    "[[" +
+    path +
+    "|" +
+    label.replace(/[|\[\]\r\n<>]/g, " ").slice(0, 120) +
+    "]]"
+  );
+}
+const sourcePath = (s: Source) => "Sources/" + s.id + "-" + slug(s.title);
+const memberPath = (m: Member) => "Assignments/" + m.id;
+const sourceLink = (s: Source) => link(sourcePath(s), sourceTitle(s));
+const memberLink = (m: Member) =>
+  link(memberPath(m), m.role === "lead" ? "Research lead" : m.task);
+function frontmatter(fields: Record<string, string | string[]>) {
+  return (
+    "---\n" +
+    Object.entries(fields)
+      .map(([k, v]) => k + ": " + JSON.stringify(v))
+      .join("\n") +
+    "\n---\n\n"
+  );
+}
+
+export function exportVault(run: Run) {
+  const write = (
+    file: string,
+    fields: Record<string, string | string[]>,
+    lines: string[],
+  ) =>
+    writeNote(
+      join(run.vault, file + ".md"),
+      frontmatter(fields) + lines.join("\n") + "\n",
+    );
+  const sourceById = new Map(run.sources.map((s) => [s.id, s]));
+  const byId = new Map(run.members.map((m) => [m.id, m]));
+  const topics = [
+    ...new Set(run.sources.flatMap((s) => s.notes.flatMap((n) => n.tags))),
+  ].sort();
+  mkdirSync(join(run.vault, ".obsidian"), { recursive: true });
+  write(
+    "Home",
+    { tags: ["research/index"], status: run.status, created: run.createdAt },
+    [
+      "# " + plain(run.title),
+      "",
+      plain(run.brief),
+      "",
+      "[[Synthesis]] · [[Source index]] · [[Research log]]",
+      "",
+      "## Assignments",
+      ...run.members.map((m) => "- " + memberLink(m) + " · " + m.state),
+      "",
+      "## Topics",
+      ...topics.map((t) => "- #" + t),
+    ],
+  );
+  write("Synthesis", { tags: ["research/synthesis"], status: run.status }, [
+    "# Synthesis",
+    "",
+    "[[Home]]",
+    "",
+    ...(run.report
+      ? [
+          plain(run.report.overview),
+          "",
+          "## Findings",
+          ...run.report.findings.map(
+            (f) =>
+              "- " +
+              plain(f.claim) +
+              " " +
+              f.sourceIds
+                .map((id) => sourceLink(sourceById.get(id)!))
+                .join(" · "),
+          ),
+          "",
+          "## Open questions",
+          ...run.report.gaps.map((g) => "- " + plain(g)),
+        ]
+      : [
+          "The research lead is gathering evidence.",
+          "",
+          ...run.sources.flatMap((s) =>
+            s.notes.map((n) => "- " + plain(n.summary) + " " + sourceLink(s)),
+          ),
+        ]),
+  ]);
+  write("Source index", { tags: ["research/index"] }, [
+    "# Source index",
+    "",
+    "[[Home]]",
+    "",
+    ...run.sources.map(
+      (s) =>
+        "- " +
+        sourceLink(s) +
+        " · " +
+        new URL(s.url).hostname +
+        " " +
+        [...new Set(s.notes.flatMap((n) => n.tags))]
+          .map((t) => "#" + t)
+          .join(" "),
+    ),
+  ]);
+  for (const s of run.sources) {
+    const tags = [...new Set(s.notes.flatMap((n) => n.tags))];
+    write(
+      sourcePath(s),
+      {
+        tags: ["research/source", ...tags],
+        url: s.url,
+        captured: s.capturedAt,
+        aliases: [sourceTitle(s)],
+      },
+      [
+        "# " + plain(sourceTitle(s)),
+        "",
+        "[Original page](<" +
+          s.url.replace(/>/g, "%3E").replace(/</g, "%3C") +
+          ">) · [[Source index]]",
+        "",
+        "## Findings",
+        ...s.notes.flatMap((n) => [
+          "",
+          plain(n.summary),
+          ...(n.limitation ? ["", "Limitation — " + plain(n.limitation)] : []),
+          "",
+          memberLink(byId.get(n.memberId)!),
+        ]),
+        "",
+        "## Captured excerpt",
+        "",
+        "> " + plain(s.excerpt),
+        "",
+        "Collected by " + memberLink(byId.get(s.memberId)!),
+      ],
+    );
+  }
+  for (const m of run.members) {
+    write(
+      memberPath(m),
+      {
+        tags: ["research/assignment"],
+        role: m.role,
+        status: m.state,
+        thread: m.threadId ?? "",
+      },
+      [
+        "# " + plain(m.role === "lead" ? "Research lead" : m.task),
+        "",
+        "[[Home]]",
+        "",
+        plain(m.task),
+        "",
+        plain(m.detail),
+        "",
+        "## Sources",
+        ...run.sources
+          .filter(
+            (s) =>
+              s.memberId === m.id || s.notes.some((n) => n.memberId === m.id),
+          )
+          .map((s) => "- " + sourceLink(s)),
+      ],
+    );
+  }
+  write("Research log", { tags: ["research/log"] }, [
+    "# Research log",
+    "",
+    "[[Home]]",
+    "",
+    ...run.log.map((e) => "- " + e.at + " · " + plain(e.text)),
+  ]);
+}
