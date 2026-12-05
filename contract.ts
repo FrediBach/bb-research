@@ -20,6 +20,26 @@ export const noteInput = z.object({
 const note = noteInput
   .omit({ sourceId: true })
   .extend({ memberId: id, at: z.string() });
+export const imageCandidate = z.object({
+  url: z.string().url().max(4096),
+  description: z.string().max(600),
+});
+export const saveImageInput = z.object({
+  sourceId: id,
+  url: imageCandidate.shape.url,
+  caption: z.string().trim().min(1).max(600),
+  credit: z.string().trim().max(400).default(""),
+  rights: z.string().trim().max(400).default(""),
+});
+export const savedImage = saveImageInput.omit({ sourceId: true }).extend({
+  digest: z.string().regex(/^[a-f0-9]{64}$/),
+  format: z.enum(["jpg", "png", "webp", "gif"]),
+  width: z.number().int().positive(),
+  height: z.number().int().positive(),
+  capturedAt: z.string(),
+});
+export type SavedImage = z.infer<typeof savedImage>;
+export type ImageCandidate = z.infer<typeof imageCandidate>;
 const source = z.object({
   id,
   url: z.string(),
@@ -28,6 +48,7 @@ const source = z.object({
   capturedAt: z.string(),
   memberId: id,
   notes: z.array(note),
+  images: z.array(savedImage).optional(),
 });
 export const reportInput = z.object({
   overview: z.string().trim().min(1).max(3200),
@@ -98,6 +119,18 @@ export const contract = {
     input: z.object({ id }),
     output: runSchema.nullable(),
     tags: (p: { id: string }) => ["run-" + p.id],
+  },
+  discover_images: {
+    experimental_description:
+      "Find image candidates on a captured source page.",
+    input: z.object({ runId: id, sourceId: id }),
+    output: z.array(imageCandidate),
+  },
+  save_image: {
+    experimental_description:
+      "Save a discovered image with its caption and attribution to the investigation.",
+    input: saveImageInput.extend({ runId: id }),
+    output: savedImage,
   },
   membership: {
     experimental_description: "Find the investigation for a BB thread.",

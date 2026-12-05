@@ -1,5 +1,5 @@
 import type Database from "better-sqlite3";
-import type { Run } from "./contract";
+import type { Run, ImageCandidate, SavedImage } from "./contract";
 import { runSchema, summary } from "./contract";
 import { exportVault } from "./vault";
 
@@ -15,6 +15,8 @@ export class Store {
     db.exec(
       "CREATE TABLE IF NOT EXISTS investigations (id TEXT PRIMARY KEY, updated TEXT NOT NULL, summary TEXT NOT NULL, body TEXT NOT NULL); CREATE TABLE IF NOT EXISTS membership (thread TEXT PRIMARY KEY, run TEXT NOT NULL); CREATE TABLE IF NOT EXISTS pending_exports (run TEXT PRIMARY KEY)",
     );
+    db.exec(`CREATE TABLE IF NOT EXISTS image_candidates (run TEXT, source TEXT, url TEXT, PRIMARY KEY(run,source,url));
+      CREATE TABLE IF NOT EXISTS image_files (digest TEXT PRIMARY KEY, format TEXT NOT NULL, bytes BLOB NOT NULL)`);
   }
   list() {
     return this.db
@@ -44,6 +46,26 @@ export class Store {
       )?.run ?? null
     );
   }
+  rememberImages(run: string, source: string, candidates: ImageCandidate[]) {
+    const insert = this.db.prepare(
+      "INSERT OR IGNORE INTO image_candidates VALUES (?,?,?)",
+    );
+    this.db.transaction(() => {
+      for (const c of candidates) insert.run(run, source, c.url);
+    })();
+  }
+  discovered(run: string, source: string, url: string) {
+    return !!this.db
+      .prepare(
+        "SELECT 1 FROM image_candidates WHERE run=? AND source=? AND url=?",
+      )
+      .get(run, source, url);
+  }
+  imageFile(digest: string) {
+    return this.db
+      .prepare("SELECT format,bytes FROM image_files WHERE digest=?")
+      .get(digest) as { format: string; bytes: Buffer } | undefined;
+  }
   recoverExports() {
     for (const row of this.db
       .prepare("SELECT run FROM pending_exports")
@@ -51,7 +73,7 @@ export class Store {
       this.save(this.get((row as { run: string }).run));
     }
   }
-  save(run: Run) {
+  save(run: Run, file?: { image: SavedImage; bytes: Buffer }, rebuild = false) {
     run.updatedAt = new Date().toISOString();
     run.sourceCount = run.sources.length;
     run.collectorCount = run.members.filter(
@@ -70,6 +92,10 @@ export class Store {
         );
     const tags = ["runs", "run-" + run.id];
     this.db.transaction(() => {
+      if (file)
+        this.db
+          .prepare("INSERT OR IGNORE INTO image_files VALUES (?,?,?)")
+          .run(file.image.digest, file.image.format, file.bytes);
       persist();
       this.db
         .prepare("INSERT OR IGNORE INTO pending_exports VALUES (?)")
@@ -85,7 +111,7 @@ export class Store {
     })();
     let error: string | null = null;
     try {
-      exportVault(run);
+      exportVault(run, (digest) => this.imageFile(digest)?.bytes, rebuild);
       this.db.prepare("DELETE FROM pending_exports WHERE run = ?").run(run.id);
     } catch (cause) {
       error = cause instanceof Error ? cause.message : String(cause);

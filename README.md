@@ -18,9 +18,10 @@ Open **Research** in BB's navigation. Under Settings → Plugins → Research, o
 
 1. Choose **New investigation**, select the BB project, enter a brief, and choose the maximum number of concurrent collector assignments. For example, ask “How do Obsidian's internal links and properties support a searchable literature review? Use the official help as the starting source.”
 2. Open **Overview** to see the lead and collectors. Assign another question yourself, or let the lead delegate. Pick a thread in the sidebar, compose a direction or select a suggested focus, then choose **Send direction**. BB steers an active turn or starts a new turn in an idle thread. **Stop** interrupts the selected thread. The **Research** side-panel tab also exposes controls alongside a participating conversation.
-3. Search the **Source library** by title, domain, excerpt, finding, or tag. Expand a source to see its evidence and limitations. **Activity** records directions, assignments, reads, and thread transitions.
-4. Open **Synthesis** for the lead's report. Each finding links to its source records. A new direction from the desk reopens a published investigation. The previous synthesis remains readable while the team works on a revision.
-5. In Obsidian, use **Open folder as vault** on the directory shown under **Synthesis**. The vault updates during the investigation.
+3. For visual topics, collectors select representative images from the pages they read. Browse the **Image gallery** to enlarge posters or search by caption, creator, source, and tag. To add an image yourself, expand its record in **Source library**, choose **Find images**, then save it with a caption and any stated credit or rights. This also works on previously published investigations.
+4. Search the **Source library** by title, domain, excerpt, finding, or tag. Expand a source to see its evidence and limitations. **Activity** records directions, assignments, reads, and thread transitions.
+5. Open **Synthesis** for the lead's report. Each finding links to its source records. A new direction from the desk reopens a published investigation. The previous synthesis remains readable while the team works on a revision.
+6. In Obsidian, use **Open folder as vault** on the directory shown under **Synthesis**. The vault updates during the investigation.
 
 ### Vault layout
 
@@ -30,6 +31,7 @@ Open **Research** in BB's navigation. Under Settings → Plugins → Research, o
 | Synthesis.md | Findings with source backlinks, open questions, or preliminary evidence |
 | Source index.md | Browsable bibliography with domains and tags |
 | Sources/ | One note per captured URL, with retrieval time, excerpt, findings, limitations and contributor links |
+| Image gallery.md and Media/ | Locally stored images embedded with captions, source links and attribution. Created when the first image is saved. |
 | Assignments/ | Collector and lead briefs, BB thread IDs, status, and source links |
 | Research log.md | Chronological record of the investigation |
 
@@ -38,6 +40,8 @@ The plugin owns these generated notes. Use additional notes or folders for perso
 ### Browsing
 
 Each read launches an isolated headless browser on the BB server. It reads rendered page text and links in bounded chunks. A page must resolve to a public IPv4 address. Reads stay on the requested hostname. Open canonical destination URLs directly for cross-host redirects. Pages requiring authentication, third-party resources, PDF parsing, or human verification can require a different source. DuckDuckGo HTML provides default discovery. If it returns an empty result list or a challenge page, the plugin queries Wikipedia and labels those results as encyclopedia leads. An optional Browserbase key enables its search API. BB provider search and seed URLs can also supply leads.
+
+Image discovery includes rendered images, responsive and lazy-loaded sources, direct image links, and social previews. Images may be hosted on a separate public CDN. Collection supports JPEG, PNG, WebP and GIF up to 8 MiB and 64 megapixels per file. Image bytes are stored in BB and can be restored by **Rebuild vault**.
 
 ### CLI
 

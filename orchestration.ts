@@ -143,6 +143,7 @@ export class Desk {
           : {}),
         prompt:
           prompt +
+          " When the question concerns visual work (such as posters, art, or design), collect representative examples using research_save_image on research_read image candidates. Select the actual work and preserve the source attribution." +
           "\n\nResearch brief\n" +
           run.brief +
           (parent ? "\n\nYour assignment\n" + task : ""),

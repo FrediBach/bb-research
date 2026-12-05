@@ -1,13 +1,22 @@
 import { useState, type FormEvent, type ReactNode } from "react";
 import {
   definePluginApp,
+  experimental_ImageLightbox as ImageLightbox,
   experimental_useRpcQuery as useQuery,
   useBbContext,
   useBbNavigate,
   useRpc,
   UrlLink,
 } from "@get-bb/plugin-sdk/app";
-import { sourceTitle, contract, type Run, type Member } from "./contract";
+import {
+  sourceTitle,
+  contract,
+  type Run,
+  type Member,
+  type Source,
+  type SavedImage,
+  type ImageCandidate,
+} from "./contract";
 import { Button } from "./components/ui/button";
 import { Icon } from "./components/ui/icon";
 import { Input } from "./components/ui/input";
@@ -16,6 +25,7 @@ import { cn } from "./lib/utils";
 const sections = [
   { id: "overview", title: "Overview", icon: "GridView" },
   { id: "sources", title: "Source library", icon: "Layers" },
+  { id: "images", title: "Image gallery", icon: "GridView" },
   { id: "synthesis", title: "Synthesis", icon: "FileText" },
   { id: "activity", title: "Activity", icon: "Clock" },
 ];
@@ -174,6 +184,7 @@ function Direct({ run, initial }: { run: Run; initial?: string }) {
         <div className="flex flex-wrap gap-1">
           {[
             "Check primary sources",
+            "Collect visual examples",
             "Investigate contradictions",
             "Summarize gaps",
           ].map((s) => (
@@ -316,6 +327,13 @@ function Sidebar({ subPath }: { subPath: string }) {
                 end={
                   s.id === "sources" ? (
                     <span className="font-mono text-xs">{run.sourceCount}</span>
+                  ) : s.id === "images" ? (
+                    <span className="font-mono text-xs">
+                      {run.sources.reduce(
+                        (n, source) => n + (source.images?.length || 0),
+                        0,
+                      )}
+                    </span>
                   ) : null
                 }
               >
@@ -486,6 +504,226 @@ function Assignments({ run }: { run: Run }) {
     </section>
   );
 }
+function ImageGrid({
+  entries,
+}: {
+  entries: { source: Source; image: SavedImage }[];
+}) {
+  const [open, setOpen] = useState<SavedImage | null>(null);
+  const imageUrl = (digest: string) =>
+    "/api/v1/plugins/research/http/image?id=" + digest;
+  return (
+    <>
+      <div className="grid gap-4 sm:grid-cols-2 lg:grid-cols-3">
+        {entries.map(({ source, image }) => (
+          <figure
+            key={source.id + image.digest}
+            className="overflow-hidden rounded-lg border border-border bg-card"
+          >
+            <button
+              type="button"
+              className="block w-full bg-muted/40 p-3"
+              aria-label={"Enlarge " + image.caption}
+              onClick={() => setOpen(image)}
+            >
+              <img
+                src={imageUrl(image.digest)}
+                alt={image.caption}
+                loading="lazy"
+                className="h-52 w-full object-contain"
+              />
+            </button>
+            <figcaption className="space-y-1 p-3 text-sm">
+              <p className="font-medium">{image.caption}</p>
+              <UrlLink href={source.url} className="underline">
+                {sourceTitle(source)}
+              </UrlLink>
+              {image.credit && (
+                <p className="text-xs text-muted-foreground">{image.credit}</p>
+              )}
+              {image.rights && (
+                <p className="text-xs text-muted-foreground">{image.rights}</p>
+              )}
+            </figcaption>
+          </figure>
+        ))}
+      </div>
+      {open && (
+        <ImageLightbox
+          isOpen
+          title={open.caption}
+          imageAlt={open.caption}
+          imageSrc={imageUrl(open.digest)}
+          onClose={() => setOpen(null)}
+        />
+      )}
+    </>
+  );
+}
+function Gallery({ run }: { run: Run }) {
+  const [query, setQuery] = useState("");
+  const entries = run.sources.flatMap((source) =>
+    (source.images ?? []).map((image) => ({ source, image })),
+  );
+  const filtered = entries.filter(({ source, image }) =>
+    [
+      sourceTitle(source),
+      image.caption,
+      image.credit,
+      image.rights,
+      ...source.notes.flatMap((n) => n.tags),
+    ]
+      .join(" ")
+      .toLowerCase()
+      .includes(query.toLowerCase()),
+  );
+  if (!entries.length)
+    return (
+      <p className={card}>
+        Open a source in the Source library and choose Find images, or ask a
+        collector to gather visual examples.
+      </p>
+    );
+  return (
+    <section>
+      <Input
+        type="search"
+        aria-label="Search images"
+        placeholder="Search captions, sources, credits, or tags…"
+        className="mb-4"
+        value={query}
+        onChange={(e) => setQuery(e.target.value)}
+      />
+      {filtered.length ? (
+        <ImageGrid entries={filtered} />
+      ) : (
+        <p>No matching images.</p>
+      )}
+    </section>
+  );
+}
+function SourceImages({ runId, source }: { runId: string; source: Source }) {
+  const rpc = useRpc<typeof contract>(),
+    { pending, error, act } = useAction();
+  const [candidates, setCandidates] = useState<ImageCandidate[] | null>(null),
+    [url, setUrl] = useState(""),
+    [caption, setCaption] = useState(""),
+    [credit, setCredit] = useState(""),
+    [rights, setRights] = useState(""),
+    [notice, setNotice] = useState("");
+  function select(candidate?: ImageCandidate) {
+    setUrl(candidate?.url || "");
+    setCaption(candidate?.description || "");
+    setCredit("");
+    setRights("");
+    setNotice("");
+  }
+  return (
+    <section className="space-y-2">
+      {source.images?.length ? (
+        <ImageGrid
+          entries={source.images.map((image) => ({ source, image }))}
+        />
+      ) : null}
+      <Button
+        size="sm"
+        variant="outline"
+        disabled={pending}
+        onClick={() =>
+          void act(async () => {
+            const found = await rpc.call("discover_images", {
+              runId,
+              sourceId: source.id,
+            });
+            setCandidates(found);
+            select(found[0]);
+          })
+        }
+      >
+        {pending ? "Working…" : "Find images"}
+      </Button>
+      {candidates?.length === 0 && (
+        <p>No supported images found on this page.</p>
+      )}
+      {candidates && candidates.length > 0 && (
+        <form
+          className="grid gap-2 rounded-md border border-border p-3"
+          onSubmit={(e) => {
+            e.preventDefault();
+            void act(async () => {
+              await rpc.call("save_image", {
+                runId,
+                sourceId: source.id,
+                url,
+                caption,
+                credit,
+                rights,
+              });
+              setNotice("Saved to the image gallery.");
+            });
+          }}
+        >
+          <label>
+            Page image
+            <select
+              className={controlClass}
+              value={url}
+              onChange={(e) =>
+                select(candidates.find((c) => c.url === e.target.value))
+              }
+            >
+              {candidates.map((c) => (
+                <option key={c.url} value={c.url}>
+                  {c.description || new URL(c.url).pathname.split("/").pop()}
+                </option>
+              ))}
+            </select>
+          </label>
+          {url && (
+            <UrlLink href={url} className="underline">
+              View original image
+            </UrlLink>
+          )}
+          <Input
+            aria-label="Image caption"
+            placeholder="Caption"
+            maxLength={600}
+            value={caption}
+            onChange={(e) => setCaption(e.target.value)}
+            required
+          />
+          <Input
+            aria-label="Image credit"
+            placeholder="Artist or credit, as stated"
+            maxLength={400}
+            value={credit}
+            onChange={(e) => setCredit(e.target.value)}
+          />
+          <Input
+            aria-label="Image rights"
+            placeholder="Rights or license, if stated"
+            maxLength={400}
+            value={rights}
+            onChange={(e) => setRights(e.target.value)}
+          />
+          <Button
+            size="sm"
+            type="submit"
+            disabled={
+              pending ||
+              !caption.trim() ||
+              source.images?.some((i) => i.url === url)
+            }
+          >
+            Save image
+          </Button>
+        </form>
+      )}
+      {notice && <p role="status">{notice}</p>}
+      <ErrorText text={error} />
+    </section>
+  );
+}
 function Sources({ run, focus }: { run: Run; focus?: string }) {
   const [filter, setFilter] = useState("");
   const list = run.sources.filter((s) =>
@@ -558,6 +796,7 @@ function Sources({ run, focus }: { run: Run; focus?: string }) {
                   ))}
                 </div>
               ))}
+              <SourceImages runId={run.id} source={s} />
               <blockquote className="text-xs text-muted-foreground">
                 {s.excerpt}
               </blockquote>
@@ -768,6 +1007,8 @@ function Page({ subPath }: { subPath: string }) {
         <ErrorText text={run.exportError} />
         {section === "sources" ? (
           <Sources key={id} run={run} focus={focus} />
+        ) : section === "images" ? (
+          <Gallery run={run} key={id} />
         ) : section === "synthesis" ? (
           <Synthesis key={id} run={run} />
         ) : section === "activity" ? (

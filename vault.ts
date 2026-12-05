@@ -1,4 +1,5 @@
 import {
+  existsSync,
   mkdirSync,
   readFileSync,
   renameSync,
@@ -7,7 +8,13 @@ import {
 } from "node:fs";
 import { randomUUID } from "node:crypto";
 import { dirname, join } from "node:path";
-import { sourceTitle, type Member, type Run, type Source } from "./contract";
+import {
+  sourceTitle,
+  type Member,
+  type Run,
+  type Source,
+  type SavedImage,
+} from "./contract";
 
 export function slug(title: string) {
   return (
@@ -20,9 +27,15 @@ export function slug(title: string) {
   );
 }
 
-function writeNote(path: string, content: string) {
+function writeNote(path: string, content: string | Buffer) {
   try {
-    if (readFileSync(path, "utf8") === content) return;
+    const current = readFileSync(path);
+    if (
+      Buffer.isBuffer(content)
+        ? current.equals(content)
+        : current.toString("utf8") === content
+    )
+      return;
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
   }
@@ -73,7 +86,30 @@ function frontmatter(fields: Record<string, string | string[]>) {
   );
 }
 
-export function exportVault(run: Run) {
+const mediaPath = (img: SavedImage) => "Media/" + img.digest + "." + img.format;
+function imageLines(img: SavedImage) {
+  return [
+    "![[" + mediaPath(img) + "|480]]",
+    "",
+    plain(img.caption),
+    "",
+    [
+      img.credit && plain(img.credit),
+      img.rights && plain(img.rights),
+      "[Image file](<" +
+        img.url.replace(/>/g, "%3E").replace(/</g, "%3C") +
+        ">)",
+    ]
+      .filter(Boolean)
+      .join(" · "),
+    "",
+  ];
+}
+export function exportVault(
+  run: Run,
+  file: (digest: string) => Buffer | undefined,
+  rebuild = false,
+) {
   const write = (
     file: string,
     fields: Record<string, string | string[]>,
@@ -89,6 +125,30 @@ export function exportVault(run: Run) {
     ...new Set(run.sources.flatMap((s) => s.notes.flatMap((n) => n.tags))),
   ].sort();
   mkdirSync(join(run.vault, ".obsidian"), { recursive: true });
+  const illustrated = run.sources.filter((s) => s.images?.length);
+  if (illustrated.length) {
+    for (const s of illustrated)
+      for (const img of s.images!) {
+        const path = join(run.vault, mediaPath(img));
+        if (!rebuild && existsSync(path)) continue;
+        const bytes = file(img.digest);
+        if (!bytes) throw new Error("Missing captured image " + img.digest);
+        writeNote(path, bytes);
+      }
+    write("Image gallery", { tags: ["research/images"] }, [
+      "# Image gallery",
+      "",
+      "[[Home]] · [[Source index]]",
+      "",
+      ...illustrated.flatMap((s) => [
+        "## " + plain(sourceTitle(s)),
+        "",
+        sourceLink(s),
+        "",
+        ...s.images!.flatMap(imageLines),
+      ]),
+    ]);
+  }
   write(
     "Home",
     { tags: ["research/index"], status: run.status, created: run.createdAt },
@@ -97,7 +157,8 @@ export function exportVault(run: Run) {
       "",
       plain(run.brief),
       "",
-      "[[Synthesis]] · [[Source index]] · [[Research log]]",
+      "[[Synthesis]] · [[Source index]] · [[Research log]]" +
+        (illustrated.length ? " · [[Image gallery]]" : ""),
       "",
       "## Assignments",
       ...run.members.map((m) => "- " + memberLink(m) + " · " + m.state),
@@ -109,7 +170,7 @@ export function exportVault(run: Run) {
   write("Synthesis", { tags: ["research/synthesis"], status: run.status }, [
     "# Synthesis",
     "",
-    "[[Home]]",
+    "[[Home]]" + (illustrated.length ? " · [[Image gallery]]" : ""),
     "",
     ...(run.report
       ? [
@@ -180,6 +241,9 @@ export function exportVault(run: Run) {
           memberLink(byId.get(n.memberId)!),
         ]),
         "",
+        ...(s.images?.length
+          ? ["## Images", "", ...s.images.flatMap(imageLines)]
+          : []),
         "## Captured excerpt",
         "",
         "> " + plain(s.excerpt),

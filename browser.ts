@@ -34,6 +34,16 @@ export function webUrl(value: string) {
   url.hash = "";
   return url;
 }
+export async function publicAddress(url: URL) {
+  const addresses = await lookup(url.hostname, { all: true, family: 4 });
+  if (
+    !addresses.length ||
+    addresses.some((a) => ipaddr.process(a.address).range() !== "unicast")
+  ) {
+    throw new Error("The source must resolve to a public internet address.");
+  }
+  return addresses[0].address;
+}
 async function withPage<T>(
   url: URL,
   options: BrowserOptions,
@@ -42,13 +52,7 @@ async function withPage<T>(
 ) {
   signal.throwIfAborted();
   const stagehand = await sdk(options);
-  const addresses = await lookup(url.hostname, { all: true, family: 4 });
-  if (
-    !addresses.length ||
-    addresses.some((a) => ipaddr.process(a.address).range() !== "unicast")
-  ) {
-    throw new Error("The source must resolve to a public internet address.");
-  }
+  const address = await publicAddress(url);
   // One fresh profile and one public origin per read. Pin Chrome to the IP
   // verified above, including subresources and subsequent DNS requests.
   const browser = await stagehand.localBrowser.launch({
@@ -63,7 +67,7 @@ async function withPage<T>(
       "--host-resolver-rules=MAP " +
         url.hostname +
         " " +
-        addresses[0].address +
+        address +
         ", MAP * ~NOTFOUND, EXCLUDE localhost, EXCLUDE 127.0.0.1",
     ],
   });
@@ -116,6 +120,55 @@ export async function readPage(
         text: text.slice(start, start + 14000),
         excerpt: text.slice(0, 700),
         total: text.length,
+        base: document.baseURI,
+        images: [
+          ...Array.from(body.querySelectorAll<HTMLImageElement>("img"))
+            .filter((img) => {
+              const w = img.naturalWidth || Number(img.getAttribute("width")),
+                h = img.naturalHeight || Number(img.getAttribute("height"));
+              return (
+                !img.closest("header,nav,footer") &&
+                (!w || !h || Math.max(w, h) >= 96 || img.dataset.src)
+              );
+            })
+            .slice(0, 100)
+            .flatMap((img) => {
+              const set = img.dataset.srcset || img.srcset;
+              const largest = set
+                .split(",")
+                .map((part) => part.trim().split(/\s+/))
+                .filter((parts) => /^\d+w$/.test(parts[1] || ""))
+                .sort((a, b) => parseInt(b[1]) - parseInt(a[1]))[0];
+              const description = [
+                img.alt,
+                img.closest("figure")?.querySelector("figcaption")?.textContent,
+              ]
+                .filter(Boolean)
+                .join(" · ")
+                .slice(0, 600);
+              return [
+                largest?.[0],
+                img.dataset.src || img.dataset.lazySrc,
+                img.currentSrc || img.getAttribute("src"),
+              ].map((raw) => ({ raw, description }));
+            }),
+          {
+            raw: document
+              .querySelector('meta[property="og:image"]')
+              ?.getAttribute("content"),
+            description:
+              document
+                .querySelector('meta[property="og:image:alt"]')
+                ?.getAttribute("content") || document.title,
+          },
+          ...Array.from(body.querySelectorAll<HTMLAnchorElement>("a[href]"))
+            .filter((a) => /\.(?:jpe?g|png|webp|gif)(?:[?#]|$)/i.test(a.href))
+            .slice(0, 40)
+            .map((a) => ({
+              raw: a.href,
+              description: (a.innerText || a.title).slice(0, 600),
+            })),
+        ].filter((item) => item.raw && item.raw.length <= 4096),
         links: Array.from(body.querySelectorAll<HTMLAnchorElement>("a[href]"))
           .filter((a) => a.innerText.trim() && /^https?:/.test(a.href))
           .slice(0, 24)
@@ -126,10 +179,36 @@ export async function readPage(
       };
     }, offset),
   );
-  if (webUrl(result.url).hostname !== url.hostname || !result.text.trim())
+  const candidates = new Map<string, string>();
+  for (const { raw, description } of result.images) {
+    if (!raw) continue;
+    try {
+      const u = webUrl(new URL(raw, result.base).href);
+      if (
+        /\.svgz?$/i.test(u.pathname) ||
+        /(?:^|[/. _-])(logo|favicon|sprite|tracking|spacer)(?:[/. _-]|$)/i.test(
+          u.pathname,
+        )
+      )
+        continue;
+      if (!candidates.get(u.href))
+        candidates.set(u.href, description.trim().slice(0, 600));
+      if (candidates.size >= 40) break;
+    } catch {
+      /* Some pages contain inline or malformed image URLs. */
+    }
+  }
+  if (
+    webUrl(result.url).hostname !== url.hostname ||
+    (!result.text.trim() && (offset > 0 || !candidates.size))
+  )
     throw new Error("The source returned no readable text at this offset.");
   return {
     ...result,
+    images: Array.from(candidates, ([url, description]) => ({
+      url,
+      description,
+    })),
     url: webUrl(result.url).href,
     title: result.title || url.hostname,
   };

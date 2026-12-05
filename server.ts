@@ -1,5 +1,9 @@
 import { randomUUID } from "node:crypto";
-import type { BbPluginApi, PluginAgentToolContext } from "@get-bb/plugin-sdk";
+import type {
+  BbPluginApi,
+  PluginAgentToolContext,
+  PluginAgentToolResult,
+} from "@get-bb/plugin-sdk";
 import { z } from "zod";
 import {
   contract,
@@ -7,8 +11,12 @@ import {
   noteInput,
   reportInput,
   startInput,
+  saveImageInput,
+  type Run,
+  type SavedImage,
 } from "./contract";
 import { readPage, searchWeb } from "./browser";
+import { downloadImage } from "./media";
 import { record, Store } from "./store";
 import { active, Desk, target } from "./orchestration";
 
@@ -47,13 +55,78 @@ export default function plugin(bb: BbPluginApi) {
   const desk = new Desk(bb, store);
   const start = async (input: z.infer<typeof startInput>) =>
     desk.start(input, (await settings.get()).vaultDirectory ?? "");
+  const sourceFor = (run: Run, sourceId: string) => {
+    const source = run.sources.find((s) => s.id === sourceId);
+    if (!source)
+      throw new Error("Choose a captured source from this investigation.");
+    return source;
+  };
+  async function saveImage(
+    runId: string,
+    input: z.infer<typeof saveImageInput>,
+    signal: AbortSignal,
+  ) {
+    const source = sourceFor(store.get(runId), input.sourceId);
+    const existing = source.images?.find((img) => img.url === input.url);
+    if (existing) return existing;
+    if (!store.discovered(runId, source.id, input.url))
+      throw new Error("Choose an image returned by a read of this source.");
+    const { bytes, ...info } = await downloadImage(input.url, signal);
+    signal.throwIfAborted();
+    const fresh = store.get(runId),
+      s = sourceFor(fresh, input.sourceId);
+    const duplicate = s.images?.find(
+      (img) => img.url === input.url || img.digest === info.digest,
+    );
+    if (duplicate) return duplicate;
+    const image: SavedImage = {
+      ...info,
+      url: input.url,
+      caption: input.caption,
+      credit: input.credit,
+      rights: input.rights,
+      capturedAt: new Date().toISOString(),
+    };
+    (s.images ??= []).push(image);
+    record(fresh, "Saved image · " + image.caption);
+    store.save(fresh, { image, bytes });
+    return image;
+  }
+  bb.http.route("GET", "/image", (c) => {
+    const digest = c.req.query("id");
+    const file =
+      digest && /^[a-f0-9]{64}$/.test(digest)
+        ? store.imageFile(digest)
+        : undefined;
+    if (!file) return c.notFound();
+    return new Response(new Uint8Array(file.bytes), {
+      headers: {
+        "Content-Type":
+          "image/" + (file.format === "jpg" ? "jpeg" : file.format),
+        "Cache-Control": "private, max-age=86400",
+        "X-Content-Type-Options": "nosniff",
+      },
+    });
+  });
   const repair = (runId: string) => {
     const run = store.get(runId);
-    store.save(run);
+    store.save(run, undefined, true);
     if (run.exportError) throw new Error(run.exportError);
     return run.vault;
   };
   bb.rpc.register(contract, {
+    discover_images: async ({ runId, sourceId }, ctx) => {
+      const source = sourceFor(store.get(runId), sourceId);
+      const page = await readPage(
+        source.url,
+        await browserOptions(),
+        ctx.experimental_signal,
+      );
+      store.rememberImages(runId, sourceId, page.images);
+      return page.images;
+    },
+    save_image: ({ runId, ...input }, ctx) =>
+      saveImage(runId, input, ctx.experimental_signal),
     list: () => store.list(),
     run: ({ id }) => store.find(id),
     projects: async () =>
@@ -76,7 +149,7 @@ export default function plugin(bb: BbPluginApi) {
   >();
   const leadTools = new Set<string>();
   type Identity = Awaited<ReturnType<Desk["identify"]>>;
-  function tool<S extends z.ZodObject>(
+  function tool<S extends z.ZodObject, T>(
     name: string,
     description: string,
     parameters: S,
@@ -84,8 +157,9 @@ export default function plugin(bb: BbPluginApi) {
       input: z.output<S>,
       who: Identity,
       signal: AbortSignal,
-    ) => Promise<unknown> | unknown,
+    ) => Promise<T> | T,
     leadOnly = false,
+    present?: (value: T) => PluginAgentToolResult,
   ) {
     if (leadOnly) leadTools.add(name);
     const call = async (raw: unknown, ctx: PluginAgentToolContext) => {
@@ -100,12 +174,20 @@ export default function plugin(bb: BbPluginApi) {
           "This investigation is published. Send a new direction from the desk to reopen it.",
         );
       ctx.signal.throwIfAborted();
-      return JSON.stringify(
-        await execute(parameters.parse(raw), who, ctx.signal),
-      );
+      return execute(parameters.parse(raw), who, ctx.signal);
     };
-    toolCalls.set(name, call);
-    bb.agents.registerTool({ name, description, parameters, execute: call });
+    toolCalls.set(name, async (raw, ctx) =>
+      JSON.stringify(await call(raw, ctx)),
+    );
+    bb.agents.registerTool({
+      name,
+      description,
+      parameters,
+      execute: async (raw, ctx) => {
+        const value = await call(raw, ctx);
+        return present ? present(value) : JSON.stringify(value);
+      },
+    });
   }
   tool(
     "research_status",
@@ -158,7 +240,7 @@ export default function plugin(bb: BbPluginApi) {
   );
   tool(
     "research_read",
-    "Read a public page using Stagehand, save its provenance, and return text and links. Use offset for more text.",
+    "Read a public page using Stagehand, save its provenance, and return text, links, and image candidates for research_save_image. Use offset for more text.",
     z.object({
       url: z.string().url().max(4096),
       offset: z.number().int().min(0).default(0),
@@ -183,7 +265,9 @@ export default function plugin(bb: BbPluginApi) {
         record(fresh, "Read · " + page.title);
         store.save(fresh);
       }
+      store.rememberImages(run.id, source.id, page.images);
       return {
+        images: page.images,
         sourceId: source.id,
         url: source.url,
         title: source.title,
@@ -193,6 +277,28 @@ export default function plugin(bb: BbPluginApi) {
           offset + page.text.length < page.total
             ? offset + page.text.length
             : null,
+      };
+    },
+  );
+  tool(
+    "research_save_image",
+    "Collect a representative image returned by research_read. Save its caption and stated credit/rights. Small images are also returned for visual inspection.",
+    saveImageInput,
+    (input, { run }, signal) => saveImage(run.id, input, signal),
+    false,
+    (img) => {
+      const text = JSON.stringify(img);
+      const file = store.imageFile(img.digest);
+      if (!file || file.bytes.length > 2 * 1024 * 1024) return text;
+      return {
+        content: [
+          { type: "text", text },
+          {
+            type: "image",
+            mimeType: "image/" + (img.format === "jpg" ? "jpeg" : img.format),
+            data: file.bytes.toString("base64"),
+          },
+        ],
       };
     },
   );

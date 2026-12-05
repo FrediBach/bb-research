@@ -16,6 +16,10 @@ import plugin from "../server";
 import { readPage } from "../browser";
 import type { Run } from "../contract";
 
+vi.mock("../media", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("../media")>()),
+  downloadImage: vi.fn(),
+}));
 vi.mock("../browser", () => ({ searchWeb: vi.fn(), readPage: vi.fn() }));
 const cleanups: (() => Promise<void>)[] = [];
 afterEach(async () => {
@@ -113,6 +117,8 @@ it("collects concurrent evidence, steers the real SDK target and publishes a lin
     text: "A result.",
     total: 9,
     links: [],
+    images: [],
+    base: "https://example.org/",
   });
   const { sourceId } = await tool("t1", "research_read", {
     url: "https://example.org/study",
@@ -230,4 +236,67 @@ it("repairs a pending vault export when the plugin restarts", async () => {
     await service.done;
     await next.harness.lifecycle.dispose();
   }
+});
+
+it("collects source-bound image files, deduplicates concurrent saves, and restores vault embeds", async () => {
+  const { downloadImage, inspectImage } = await import("../media");
+  const bytes = Buffer.from(
+    "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jB1sAAAAASUVORK5CYII=",
+    "base64",
+  );
+  const info = inspectImage(bytes);
+  vi.mocked(downloadImage).mockResolvedValue({ ...info, bytes });
+  const picture = "https://cdn.example.org/poster.png";
+  const { start, get, rpc, tool, harness } = setup(),
+    runId = await start();
+  vi.mocked(readPage).mockResolvedValue({
+    title: "Poster",
+    url: "https://example.org/catalogue",
+    base: "https://example.org/",
+    text: "",
+    excerpt: "",
+    links: [],
+    total: 0,
+    images: [{ url: picture, description: "Exhibition poster" }],
+  });
+  const result = await tool("t0", "research_read", {
+    url: "https://example.org/catalogue",
+  });
+  expect(result.images[0].url).toBe(picture);
+  const input = {
+    sourceId: result.sourceId,
+    url: picture,
+    caption: "Exhibition poster",
+    credit: "Museum",
+    rights: "Artist credit",
+  };
+  await expect(
+    rpc("save_image", {
+      ...input,
+      runId,
+      url: "https://example.org/unrelated.png",
+    }),
+  ).rejects.toThrow(/returned by a read/);
+  const [native] = await Promise.all([
+    harness.behavior.callAgentTool("research_save_image", input, {
+      threadId: "t0",
+      projectId: "p",
+    }),
+    rpc("save_image", { ...input, runId }),
+  ]);
+  expect(native).toMatchObject({
+    content: [{ type: "text" }, { type: "image", mimeType: "image/png" }],
+  });
+  const run = await get(runId);
+  expect(run.sources[0].images).toHaveLength(1);
+  const relative = "Media/" + info.digest + ".png";
+  const gallery = readFileSync(join(run.vault, "Image gallery.md"), "utf8");
+  expect(gallery).toContain("![[" + relative + "|480]]");
+  expect(gallery).toContain("Museum · Artist credit");
+  expect(readFileSync(join(run.vault, "Synthesis.md"), "utf8")).toContain(
+    "[[Image gallery]]",
+  );
+  rmSync(join(run.vault, relative));
+  await rpc("export", { runId });
+  expect(readFileSync(join(run.vault, relative))).toEqual(bytes);
 });
