@@ -16,7 +16,8 @@ export class Store {
       "CREATE TABLE IF NOT EXISTS investigations (id TEXT PRIMARY KEY, updated TEXT NOT NULL, summary TEXT NOT NULL, body TEXT NOT NULL); CREATE TABLE IF NOT EXISTS membership (thread TEXT PRIMARY KEY, run TEXT NOT NULL); CREATE TABLE IF NOT EXISTS pending_exports (run TEXT PRIMARY KEY)",
     );
     db.exec(`CREATE TABLE IF NOT EXISTS image_candidates (run TEXT, source TEXT, url TEXT, PRIMARY KEY(run,source,url));
-      CREATE TABLE IF NOT EXISTS image_files (digest TEXT PRIMARY KEY, format TEXT NOT NULL, bytes BLOB NOT NULL)`);
+      CREATE TABLE IF NOT EXISTS image_files (digest TEXT PRIMARY KEY, format TEXT NOT NULL, bytes BLOB NOT NULL);
+      CREATE TABLE IF NOT EXISTS captures (id TEXT PRIMARY KEY, run TEXT NOT NULL, bytes BLOB NOT NULL)`);
   }
   list() {
     return this.db
@@ -65,6 +66,23 @@ export class Store {
     return this.db
       .prepare("SELECT format,bytes FROM image_files WHERE digest=?")
       .get(digest) as { format: string; bytes: Buffer } | undefined;
+  }
+  // Stagehand screenshots shown on the board; not part of the vault.
+  saveCapture(id: string, run: string, bytes: Buffer) {
+    this.db
+      .prepare("INSERT OR REPLACE INTO captures VALUES (?,?,?)")
+      .run(id, run, bytes);
+  }
+  capture(id: string) {
+    return (
+      this.db.prepare("SELECT bytes FROM captures WHERE id=?").get(id) as
+        | { bytes: Buffer }
+        | undefined
+    )?.bytes;
+  }
+  dropCaptures(ids: string[]) {
+    const del = this.db.prepare("DELETE FROM captures WHERE id=?");
+    this.db.transaction(() => ids.forEach((id) => del.run(id)))();
   }
   recoverExports() {
     for (const row of this.db

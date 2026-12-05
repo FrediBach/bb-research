@@ -10,15 +10,37 @@ import {
   brief,
   noteInput,
   reportInput,
+  reviewVerdict,
+  sourceTitle,
   startInput,
   saveImageInput,
+  ticketDraft,
+  toBoard,
+  type Browse,
+  type Member,
   type Run,
   type SavedImage,
 } from "./contract";
 import { readPage, searchWeb } from "./browser";
 import { downloadImage } from "./media";
 import { record, Store } from "./store";
-import { active, Desk, target } from "./orchestration";
+import { Desk, describeExecution, target } from "./orchestration";
+import {
+  beginBrowse,
+  boardDirective,
+  cancel as cancelTicket,
+  claim as claimTicket,
+  createTickets,
+  directive,
+  event,
+  finishBrowse,
+  heldBy,
+  openTickets,
+  review as reviewTicket,
+  submit as submitTicket,
+  ticketDirective,
+  workerName,
+} from "./board";
 
 export default function plugin(bb: BbPluginApi) {
   const settings = bb.settings.define({
@@ -114,6 +136,27 @@ export default function plugin(bb: BbPluginApi) {
     if (run.exportError) throw new Error(run.exportError);
     return run.vault;
   };
+  bb.http.route("GET", "/capture", (c) => {
+    const id = c.req.query("id");
+    const bytes = id && /^B-[a-f0-9-]{1,40}$/.test(id) ? store.capture(id) : undefined;
+    if (!bytes) return c.notFound();
+    return new Response(new Uint8Array(bytes), {
+      headers: {
+        "Content-Type": "image/jpeg",
+        "Cache-Control": "private, max-age=86400",
+        "X-Content-Type-Options": "nosniff",
+      },
+    });
+  });
+  const dispatch = (runId: string) =>
+    void desk
+      .dispatch(runId)
+      .catch((e) => bb.log.warn("Board dispatch failed: " + String(e)));
+  const leadOf = (runId: string) => {
+    const lead = store.get(runId).members.find((m) => m.role === "lead");
+    if (!lead) throw new Error("Start the research lead first.");
+    return lead;
+  };
   bb.rpc.register(contract, {
     discover_images: async ({ runId, sourceId }, ctx) => {
       const source = sourceFor(store.get(runId), sourceId);
@@ -129,13 +172,56 @@ export default function plugin(bb: BbPluginApi) {
       saveImage(runId, input, ctx.experimental_signal),
     list: () => store.list(),
     run: ({ id }) => store.find(id),
+    board: ({ id }) => {
+      const run = store.find(id);
+      return run ? toBoard(run) : null;
+    },
+    execution_defaults: ({ projectId }) =>
+      desk.defaultExecution(projectId).catch(() => null),
+    reviewer_preview: async ({ projectId, lead }) =>
+      desk.autoReviewer(
+        projectId,
+        lead ?? (await desk.defaultExecution(projectId).catch(() => null)),
+      ),
+    configure: ({ runId, team }) => {
+      const run = store.get(runId);
+      run.team = { ...team, lead: run.team.lead };
+      record(
+        run,
+        "Team updated · workers " +
+          describeExecution(run.team.worker ?? run.team.lead) +
+          " · reviewer " +
+          (run.team.reviewer
+            ? describeExecution(run.team.reviewer)
+            : "automatic (different lab)"),
+      );
+      store.save(run);
+      return run.team;
+    },
     projects: async () =>
       (await bb.sdk.projects.list({ includePersonal: true })).map(
         ({ id, name }) => ({ id, name }),
       ),
     membership: ({ threadId }) => store.forThread(threadId),
     start,
-    assign: ({ runId, task }) => desk.launch(runId, "collector", task),
+    assign: ({ runId, task }) => {
+      const run = store.get(runId);
+      if (run.status !== "open")
+        throw new Error(
+          run.status === "review"
+            ? "The final review is in progress."
+            : "Send the lead a direction to reopen the investigation.",
+        );
+      const [t] = createTickets(
+        run,
+        [{ title: task.split("\n")[0].slice(0, 160), description: task }],
+        null,
+        null,
+      );
+      store.save(run);
+      dispatch(runId);
+      return t.id;
+    },
     steer: ({ runId, memberId, message }) =>
       desk.steer(runId, memberId, message),
     stop: ({ runId, memberId }) => desk.stop(runId, memberId),
@@ -147,31 +233,48 @@ export default function plugin(bb: BbPluginApi) {
     string,
     (input: unknown, ctx: PluginAgentToolContext) => Promise<string>
   >();
-  const leadTools = new Set<string>();
+  type Role = Member["role"];
+  const toolRoles = new Map<string, Role[]>();
   type Identity = Awaited<ReturnType<Desk["identify"]>>;
+  // Tools the lead may still use while the final reviewer works.
+  const duringReview = new Set([
+    "research_status",
+    "research_search",
+    "research_read",
+    "research_review_submit",
+  ]);
   function tool<S extends z.ZodObject, T>(
     name: string,
     description: string,
     parameters: S,
+    roles: Role[],
+    label: { pending: string; completed: string },
     execute: (
       input: z.output<S>,
       who: Identity,
       signal: AbortSignal,
     ) => Promise<T> | T,
-    leadOnly = false,
     present?: (value: T) => PluginAgentToolResult,
   ) {
-    if (leadOnly) leadTools.add(name);
+    toolRoles.set(name, roles);
     const call = async (raw: unknown, ctx: PluginAgentToolContext) => {
       const identity = await desk.identify(ctx.threadId);
-      // Other collectors may have committed notes while identity was resolving.
+      // Other workers may have committed notes while identity was resolving.
       const current = store.get(identity.run.id);
       const who = { run: current, member: target(current, identity.member.id) };
-      if (leadOnly && who.member.role !== "lead")
-        throw new Error("Only the research lead can do this.");
+      if (!roles.includes(who.member.role))
+        throw new Error(
+          "This tool is for the " +
+            roles.map((r) => (r === "collector" ? "workers" : r)).join(" or ") +
+            ".",
+        );
       if (who.run.status === "published" && name !== "research_status")
         throw new Error(
           "This investigation is published. Send a new direction from the desk to reopen it.",
+        );
+      if (who.run.status === "review" && !duringReview.has(name))
+        throw new Error(
+          "The final review is in progress. End your turn and wait for the reviewer's verdict.",
         );
       ctx.signal.throwIfAborted();
       return execute(parameters.parse(raw), who, ctx.signal);
@@ -183,73 +286,280 @@ export default function plugin(bb: BbPluginApi) {
       name,
       description,
       parameters,
+      presentation: { label, icon: { glyph: "Explore" } },
       execute: async (raw, ctx) => {
         const value = await call(raw, ctx);
         return present ? present(value) : JSON.stringify(value);
       },
     });
   }
+  const everyone: Role[] = ["lead", "collector", "reviewer"];
+  const boardView = (run: Run) =>
+    run.tickets.map((t) => ({
+      id: t.id,
+      title: t.title,
+      status: t.status,
+      parentId: t.parentId,
+      worker: t.memberId
+        ? workerName(run, target(run, t.memberId))
+        : null,
+      ...(t.status === "review" || t.status === "done"
+        ? { result: t.result, review: t.review }
+        : {}),
+    }));
   tool(
     "research_status",
-    "Read the brief, assignments, recent directions, and a page of source notes.",
+    "Read the brief, Kanban board, team, recent activity, the draft under review, and a page of source notes.",
     z.object({ offset: z.number().int().min(0).default(0) }),
-    ({ offset }, { run }) => ({
+    everyone,
+    { pending: "Reading the research board", completed: "Read the research board" },
+    ({ offset }, { run, member }) => ({
       brief: run.brief,
       status: run.status,
-      maxCollectors: run.maxCollectors,
-      members: run.members,
+      you: { memberId: member.id, role: member.role, name: workerName(run, member) },
+      maxWorkers: run.maxCollectors,
+      board: boardView(run),
+      members: run.members.map((m) => ({
+        id: m.id,
+        name: workerName(run, m),
+        role: m.role,
+        state: m.state,
+        execution: describeExecution(m.execution),
+      })),
+      draft: run.draft,
+      reviews: run.reviews,
       activity: run.log.slice(-16),
       totalSources: run.sources.length,
       sources: run.sources.slice(offset, offset + 8),
       vault: run.vault,
       exportError: run.exportError,
+      display: boardDirective(run),
     }),
   );
   tool(
-    "research_assign",
-    "Launch one collector child thread with a distinct research question.",
-    z.object({ task: brief }),
-    ({ task }, { run }) => desk.launch(run.id, "collector", task),
-    true,
+    "research_tickets_create",
+    "Add tickets to the Kanban backlog. Workers pull them automatically. Use parentId when a ticket follows up on another.",
+    z.object({
+      tickets: z.array(ticketDraft).min(1).max(12),
+      parentId: z.string().max(32).optional(),
+    }),
+    ["lead"],
+    { pending: "Planning tickets", completed: "Planned tickets" },
+    ({ tickets, parentId }, { run, member }) => {
+      const created = createTickets(run, tickets, parentId ?? null, member.id);
+      store.save(run);
+      dispatch(run.id);
+      return {
+        created: created.map((t) => ({ id: t.id, title: t.title })),
+        display: boardDirective(run),
+      };
+    },
+  );
+  tool(
+    "research_ticket_review",
+    "Review a ticket in the Review column: accept it, send it back for rework, or close it with follow-up tickets.",
+    z.object({
+      ticketId: z.string().max(32),
+      decision: z.enum(["accept", "rework", "follow_up"]),
+      note: z.string().trim().max(1600).default(""),
+      followUps: z.array(ticketDraft).max(8).default([]),
+    }),
+    ["lead"],
+    { pending: "Reviewing a ticket", completed: "Reviewed a ticket" },
+    (input, { run, member }) => {
+      const { ticket, created } = reviewTicket(run, member, input);
+      store.save(run);
+      dispatch(run.id);
+      return {
+        ticket: ticket.id,
+        status: ticket.status,
+        created: created.map((t) => t.id),
+        remaining: openTickets(run).map((t) => t.id + " " + t.status),
+        display: ticketDirective(run, ticket),
+      };
+    },
+  );
+  tool(
+    "research_ticket_cancel",
+    "Cancel a ticket that is no longer needed.",
+    z.object({
+      ticketId: z.string().max(32),
+      reason: z.string().trim().min(1).max(800),
+    }),
+    ["lead"],
+    { pending: "Cancelling a ticket", completed: "Cancelled a ticket" },
+    ({ ticketId, reason }, { run, member }) => {
+      const t = cancelTicket(run, member, ticketId, reason);
+      store.save(run);
+      return { ticket: t.id, status: t.status };
+    },
   );
   tool(
     "research_direct",
-    "Send a live direction to a collector by assignment ID.",
+    "Send a live direction to a worker by member ID.",
     z.object({ memberId: z.string(), message: brief }),
+    ["lead"],
+    { pending: "Directing a worker", completed: "Directed a worker" },
     ({ memberId, message }, { run }) => {
       if (target(run, memberId).role !== "collector")
-        throw new Error("Choose a collector.");
+        throw new Error("Choose a worker.");
       return desk.steer(run.id, memberId, message);
     },
-    true,
   );
   tool(
-    "research_search",
-    "Discover public web sources. Read promising results with research_read.",
-    z.object({ query: z.string().trim().min(1).max(500) }),
-    async ({ query }, { run, member }, signal) => {
-      record(
-        run,
-        (member.role === "lead" ? "Lead" : "Collector") +
-          " searched · " +
-          query,
-      );
+    "research_claim",
+    "Take the next ticket from the backlog (or return the one you already hold).",
+    z.object({}),
+    ["collector"],
+    { pending: "Claiming a ticket", completed: "Claimed a ticket" },
+    (_input, { run, member }) => {
+      const t = claimTicket(run, member);
+      if (!t)
+        return {
+          ticket: null,
+          message: "The backlog is empty. End your turn with a one-line reply.",
+        };
       store.save(run);
-      return searchWeb(query, await browserOptions(), signal);
+      const parent = t.parentId
+        ? run.tickets.find((p) => p.id === t.parentId)
+        : null;
+      return {
+        ticket: {
+          id: t.id,
+          title: t.title,
+          description: t.description,
+          reviewNote: t.review || undefined,
+          previousResult: t.result ?? undefined,
+          followUpOf: parent
+            ? { id: parent.id, title: parent.title, result: parent.result }
+            : undefined,
+        },
+        display: ticketDirective(run, t),
+      };
+    },
+  );
+  tool(
+    "research_submit",
+    "Move your ticket to Review with a summary, the supporting sourceIds, and open questions. Then end your turn.",
+    z.object({
+      ticketId: z.string().max(32),
+      summary: z.string().trim().min(1).max(4000),
+      sourceIds: z.array(z.string().max(128)).max(40),
+      openQuestions: z.array(z.string().trim().min(1).max(600)).max(12).default([]),
+    }),
+    ["collector"],
+    { pending: "Submitting a ticket", completed: "Submitted a ticket for review" },
+    (input, { run, member }) => {
+      const t = submitTicket(run, member, input);
+      store.save(run);
+      return {
+        ticket: t.id,
+        status: t.status,
+        next: "End your turn now with a brief final reply for the lead.",
+        display: ticketDirective(run, t),
+      };
+    },
+  );
+  const commitBrowse = (
+    runId: string,
+    browseId: string,
+    patch: Partial<Browse>,
+    screenshot?: Buffer | null,
+  ) => {
+    const fresh = store.get(runId);
+    if (screenshot) {
+      store.saveCapture(browseId, runId, screenshot);
+      patch.screenshot = browseId;
+    }
+    finishBrowse(fresh, browseId, patch);
+    return fresh;
+  };
+  const startBrowse = (
+    run: Run,
+    member: Member,
+    kind: Browse["kind"],
+    target: string,
+    offset = 0,
+  ) => {
+    const { browse, dropped } = beginBrowse(run, member, kind, target, offset);
+    store.save(run);
+    store.dropCaptures(
+      dropped.flatMap((b) => (b.screenshot ? [b.screenshot] : [])),
+    );
+    return browse;
+  };
+  tool(
+    "research_search",
+    "Discover public web sources with a Stagehand browser. Read promising results with research_read.",
+    z.object({ query: z.string().trim().min(1).max(500) }),
+    everyone,
+    { pending: "Stagehand is searching the web", completed: "Stagehand searched the web" },
+    async ({ query }, { run, member }, signal) => {
+      const b = startBrowse(run, member, "search", query);
+      try {
+        const results = await searchWeb(query, await browserOptions(), signal);
+        store.save(
+          commitBrowse(run.id, b.id, {
+            status: "done",
+            title: query,
+            results: results.map(({ title, url }) => ({
+              title: title.slice(0, 240),
+              url: url.slice(0, 2048),
+            })),
+          }),
+        );
+        return {
+          results,
+          display: directive("stagehand", { run: run.id, browse: b.id }),
+        };
+      } catch (error) {
+        store.save(
+          commitBrowse(run.id, b.id, {
+            status: "failed",
+            error: error instanceof Error ? error.message : String(error),
+          }),
+        );
+        throw error;
+      }
     },
   );
   tool(
     "research_read",
-    "Read a public page using Stagehand, save its provenance, and return text, links, and image candidates for research_save_image. Use offset for more text.",
+    "Read a public page in a Stagehand browser, save its provenance, and return text, links, and image candidates for research_save_image. Use offset for more text.",
     z.object({
       url: z.string().url().max(4096),
       offset: z.number().int().min(0).default(0),
     }),
+    everyone,
+    { pending: "Stagehand is reading a page", completed: "Stagehand read a page" },
     async ({ url, offset }, { run, member }, signal) => {
-      record(run, "Reading · " + url);
-      store.save(run);
-      const page = await readPage(url, await browserOptions(), signal, offset);
-      const fresh = store.get(run.id);
+      const b = startBrowse(run, member, "read", url, offset);
+      let page;
+      try {
+        page = await readPage(url, await browserOptions(), signal, offset);
+      } catch (error) {
+        store.save(
+          commitBrowse(run.id, b.id, {
+            status: "failed",
+            error: error instanceof Error ? error.message : String(error),
+          }),
+        );
+        throw error;
+      }
+      const fresh = commitBrowse(
+        run.id,
+        b.id,
+        {
+          status: "done",
+          url: page.url,
+          title: page.title,
+          chars: page.text.length,
+          total: page.total,
+          links: page.links.length,
+          images: page.images.length,
+        },
+        page.screenshot,
+      );
       let source = fresh.sources.find((s) => s.url === page.url);
       if (!source) {
         source = {
@@ -263,8 +573,9 @@ export default function plugin(bb: BbPluginApi) {
         };
         fresh.sources.push(source);
         record(fresh, "Read · " + page.title);
-        store.save(fresh);
       }
+      finishBrowse(fresh, b.id, { sourceId: source.id });
+      store.save(fresh);
       store.rememberImages(run.id, source.id, page.images);
       return {
         images: page.images,
@@ -277,6 +588,7 @@ export default function plugin(bb: BbPluginApi) {
           offset + page.text.length < page.total
             ? offset + page.text.length
             : null,
+        display: directive("stagehand", { run: run.id, browse: b.id }),
       };
     },
   );
@@ -284,8 +596,9 @@ export default function plugin(bb: BbPluginApi) {
     "research_save_image",
     "Collect a representative image returned by research_read. Save its caption and stated credit/rights. Small images are also returned for visual inspection.",
     saveImageInput,
+    ["lead", "collector"],
+    { pending: "Saving an image", completed: "Saved an image" },
     (input, { run }, signal) => saveImage(run.id, input, signal),
-    false,
     (img) => {
       const text = JSON.stringify(img);
       const file = store.imageFile(img.digest);
@@ -306,6 +619,8 @@ export default function plugin(bb: BbPluginApi) {
     "research_note",
     "Attach an evidence summary, limitations, and searchable topic tags to a captured source.",
     noteInput,
+    ["lead", "collector"],
+    { pending: "Recording evidence", completed: "Recorded evidence" },
     ({ sourceId, ...input }, { run, member }) => {
       const s = run.sources.find((s) => s.id === sourceId);
       if (!s) throw new Error("Read the source first to obtain its sourceId.");
@@ -323,7 +638,9 @@ export default function plugin(bb: BbPluginApi) {
           memberId: member.id,
           at: new Date().toISOString(),
         });
-        record(run, "Added evidence · " + s.title);
+        const t = heldBy(run, member.id);
+        if (t) event(run, t, "note", "Evidence · " + sourceTitle(s), member.id);
+        else record(run, "Added evidence · " + s.title);
         store.save(run);
       }
       return { sourceId };
@@ -331,31 +648,28 @@ export default function plugin(bb: BbPluginApi) {
   );
   tool(
     "research_publish",
-    "Publish or revise the Obsidian synthesis. Cite captured source IDs for every finding.",
+    "Submit the evidence-linked synthesis. It goes to an independent final reviewer from a different AI lab before publication. Cite captured source IDs for every finding.",
     reportInput,
-    (report, { run }) => {
-      if (run.members.some((m) => m.role === "collector" && active(m)))
-        throw new Error(
-          "Collectors are still working. Wait for them to settle.",
-        );
-      const known = new Set(run.sources.map((s) => s.id));
-      if (report.findings.some((f) => f.sourceIds.some((id) => !known.has(id))))
-        throw new Error("A finding cites an unknown source ID.");
-      run.report = report;
-      run.status = "published";
-      record(run, "Published synthesis");
-      store.save(run);
-      return { vault: run.vault, exportError: run.exportError };
-    },
-    true,
+    ["lead"],
+    { pending: "Requesting the final review", completed: "Requested the final review" },
+    (report, { run }) => desk.requestReview(run.id, report),
+  );
+  tool(
+    "research_review_submit",
+    "Final reviewer only: record your verdict on the draft synthesis (approve or revise) with concrete issues.",
+    reviewVerdict,
+    ["reviewer"],
+    { pending: "Submitting the review verdict", completed: "Submitted the review verdict" },
+    (verdict, { run, member }) => desk.submitReview(run, member, verdict),
   );
   bb.agents.configure((ctx) => {
     const role = ctx.pluginMetadata.role;
-    const managed = role === "lead" || role === "collector";
+    const managed =
+      role === "lead" || role === "collector" || role === "reviewer";
     return {
       tools: managed
-        ? [...toolCalls.keys()].filter(
-            (k) => role === "lead" || !leadTools.has(k),
+        ? [...toolCalls.keys()].filter((k) =>
+            toolRoles.get(k)!.includes(role as Role),
           )
         : [],
       skills: managed ? ["research"] : [],
@@ -369,18 +683,26 @@ export default function plugin(bb: BbPluginApi) {
       desk.observe(id, m.id, t, detail);
     }
   };
+  const later = (p: Promise<unknown>) =>
+    void p.catch((e) => bb.log.warn("Board update failed: " + String(e)));
   bb.events.on("thread.active", ({ thread }) => observe(thread));
-  bb.events.on("thread.idle", ({ thread, lastAssistantText }) =>
-    observe(thread, lastAssistantText ?? undefined),
-  );
-  bb.events.on("thread.failed", ({ thread, error }) =>
-    observe(thread, error ?? "Thread failed"),
-  );
-  bb.events.on("thread.archived", ({ thread }) => observe(thread));
+  bb.events.on("thread.idle", ({ thread, lastAssistantText }) => {
+    observe(thread, lastAssistantText ?? undefined);
+    later(desk.settled(thread.id, lastAssistantText ?? ""));
+  });
+  bb.events.on("thread.failed", ({ thread, error }) => {
+    observe(thread, error ?? "Thread failed");
+    later(desk.ended(thread.id, error ?? "thread failed"));
+  });
+  bb.events.on("thread.archived", ({ thread }) => {
+    observe(thread);
+    later(desk.ended(thread.id, "thread archived"));
+  });
   bb.events.on("thread.unarchived", ({ thread }) => observe(thread));
-  bb.events.on("thread.deleted", ({ thread }) =>
-    observe({ ...thread, deletedAt: thread.deletedAt || Date.now() }),
-  );
+  bb.events.on("thread.deleted", ({ thread }) => {
+    observe({ ...thread, deletedAt: thread.deletedAt || Date.now() });
+    later(desk.ended(thread.id, "thread deleted"));
+  });
   bb.background.service("recover-investigations", {
     async start(signal) {
       store.recoverExports();

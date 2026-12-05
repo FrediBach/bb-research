@@ -108,8 +108,9 @@ export async function readPage(
   offset = 0,
 ) {
   const url = webUrl(raw);
-  const result = await withPage(url, options, signal, (page) =>
-    page.evaluate((start: number) => {
+  let screenshot: Buffer | null = null;
+  const result = await withPage(url, options, signal, async (page) => {
+    const extracted = await page.evaluate((start: number) => {
       const body =
         document.querySelector<HTMLElement>("article, main, [role=main]") ||
         document.body;
@@ -177,8 +178,18 @@ export async function readPage(
             url: a.href.slice(0, 2048),
           })),
       };
-    }, offset),
-  );
+    }, offset);
+    // A viewport snapshot lets the desk show what Stagehand actually saw.
+    try {
+      const shot = Buffer.from(
+        await page.screenshot({ type: "jpeg", quality: 55, timeout: 8000 }),
+      );
+      if (shot.length <= 900 * 1024) screenshot = shot;
+    } catch {
+      /* Screenshots are illustrative; reading text is what matters. */
+    }
+    return extracted;
+  });
   const candidates = new Map<string, string>();
   for (const { raw, description } of result.images) {
     if (!raw) continue;
@@ -211,6 +222,7 @@ export async function readPage(
     })),
     url: webUrl(result.url).href,
     title: result.title || url.hostname,
+    screenshot: screenshot as Buffer | null,
   };
 }
 

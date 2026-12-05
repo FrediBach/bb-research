@@ -1,7 +1,8 @@
-import { useState, type FormEvent, type ReactNode } from "react";
+import { useEffect, useState, type FormEvent, type ReactNode } from "react";
 import {
   definePluginApp,
   experimental_ImageLightbox as ImageLightbox,
+  experimental_ProviderModelPicker as ProviderModelPicker,
   experimental_useRpcQuery as useQuery,
   useBbContext,
   useBbNavigate,
@@ -11,6 +12,10 @@ import {
 import {
   sourceTitle,
   contract,
+  labOf,
+  memberLabel,
+  type Execution,
+  type Team,
   type Run,
   type Member,
   type Source,
@@ -21,6 +26,18 @@ import { Button } from "./components/ui/button";
 import { Icon } from "./components/ui/icon";
 import { Input } from "./components/ui/input";
 import { cn } from "./lib/utils";
+import {
+  BoardDirective,
+  BoardPanel,
+  ExecutionBadge,
+  ReviewCard,
+  ReviewDirective,
+  StagehandDirective,
+  ThreadHeaderRow,
+  TicketDirective,
+  useBoard,
+  useHttp,
+} from "./kanban";
 
 const sections = [
   { id: "overview", title: "Overview", icon: "GridView" },
@@ -76,9 +93,13 @@ function ErrorText({ text }: { text?: string | null }) {
   ) : null;
 }
 function State({ state }: { state: string }) {
-  const working = ["active", "pending", "starting", "launching"].includes(
-    state,
-  );
+  const working = [
+    "active",
+    "pending",
+    "starting",
+    "launching",
+    "review",
+  ].includes(state);
   return (
     <span className="inline-flex items-center gap-1.5 whitespace-nowrap text-xs text-muted-foreground">
       <span
@@ -90,7 +111,9 @@ function State({ state }: { state: string }) {
       />
       {state === "open"
         ? "In progress"
-        : state.charAt(0).toUpperCase() + state.slice(1)}
+        : state === "review"
+          ? "Final review"
+          : state.charAt(0).toUpperCase() + state.slice(1)}
     </span>
   );
 }
@@ -163,7 +186,7 @@ function Direct({ run, initial }: { run: Run; initial?: string }) {
         >
           {run.members.map((m) => (
             <option key={m.id} value={m.id}>
-              {m.role === "lead" ? "Research lead" : m.task}
+              {memberLabel(run.members, m)}
             </option>
           ))}
         </select>
@@ -348,6 +371,190 @@ function Sidebar({ subPath }: { subPath: string }) {
     </aside>
   );
 }
+type Picked = { providerId: string; model: string; reasoningLevel: string; serviceTier?: string };
+const asExecution = (v: Picked): Execution => ({
+  providerId: v.providerId,
+  model: v.model,
+  reasoningLevel: v.reasoningLevel,
+  ...(v.serviceTier && v.serviceTier !== "default"
+    ? { serviceTier: v.serviceTier }
+    : {}),
+});
+function Picker({
+  value,
+  onChange,
+}: {
+  value: Execution;
+  onChange: (v: Execution) => void;
+}) {
+  return (
+    <ProviderModelPicker
+      value={{ ...value, serviceTier: value.serviceTier ?? "default" }}
+      onChange={(v) => onChange(asExecution(v))}
+    />
+  );
+}
+type Preview = {
+  execution: Execution | null;
+  lab: string;
+  leadLab: string;
+  note: string;
+};
+function ReviewerPreview({
+  preview,
+  loading,
+  error,
+}: {
+  preview?: Preview;
+  loading: boolean;
+  error?: string;
+}) {
+  if (loading)
+    return (
+      <p className="text-xs text-muted-foreground">
+        Finding a reviewer from another lab…
+      </p>
+    );
+  if (!preview) return <ErrorText text={error} />;
+  const cross = preview.lab !== preview.leadLab && preview.lab !== "Unknown";
+  return (
+    <div className="flex flex-wrap items-center gap-2 text-xs">
+      <ExecutionBadge execution={preview.execution} />
+      <span
+        className={cn(
+          cross
+            ? "text-emerald-700 dark:text-emerald-300"
+            : "text-amber-700 dark:text-amber-300",
+        )}
+      >
+        {preview.note}
+      </span>
+    </div>
+  );
+}
+function TeamFields({
+  projectId,
+  team,
+  lead,
+  leadLoading = false,
+  onChange,
+  leadEditable,
+}: {
+  projectId: string;
+  team: Team;
+  lead: Execution | null;
+  leadLoading?: boolean;
+  onChange: (team: Team) => void;
+  leadEditable: boolean;
+}) {
+  const preview = useQuery({
+    contract,
+    method: "reviewer_preview",
+    input: { projectId, lead },
+    enabled: Boolean(projectId) && !team.reviewer && !leadLoading,
+  });
+  const row = "grid gap-1.5 sm:grid-cols-[7.5rem_1fr] sm:items-center";
+  const none = !lead && !leadLoading;
+  const reviewerSeed = preview.data?.execution ?? lead;
+  return (
+    <fieldset className="space-y-3">
+      <legend className="mb-2 text-sm font-medium">Team</legend>
+      <div className={row}>
+        <span className="text-xs text-muted-foreground">Lead</span>
+        {lead ? (
+          leadEditable ? (
+            <Picker
+              value={lead}
+              onChange={(v) => onChange({ ...team, lead: v })}
+            />
+          ) : (
+            <ExecutionBadge execution={lead} className="w-fit" />
+          )
+        ) : (
+          <span className="text-xs text-muted-foreground">
+            {leadLoading
+              ? "Loading available models…"
+              : "No harness is available. Enable a provider in BB settings."}
+          </span>
+        )}
+      </div>
+      <div className={row}>
+        <span className="text-xs text-muted-foreground">Workers</span>
+        <div className="flex flex-wrap items-center gap-3">
+          <label
+            className={cn(
+              "inline-flex items-center gap-1.5 text-xs",
+              !lead && "opacity-60",
+            )}
+          >
+            <input
+              type="checkbox"
+              checked={!team.worker}
+              disabled={!team.worker && !lead}
+              onChange={(e) =>
+                onChange({ ...team, worker: e.target.checked ? null : lead })
+              }
+            />
+            Same as lead
+          </label>
+          {team.worker ? (
+            <Picker
+              value={team.worker}
+              onChange={(v) => onChange({ ...team, worker: v })}
+            />
+          ) : (
+            lead && <ExecutionBadge execution={lead} />
+          )}
+        </div>
+      </div>
+      <div className={row}>
+        <span className="text-xs text-muted-foreground">Final reviewer</span>
+        <div className="space-y-2">
+          <label
+            className={cn(
+              "inline-flex items-center gap-1.5 text-xs",
+              !reviewerSeed && "opacity-60",
+            )}
+          >
+            <input
+              type="checkbox"
+              checked={!team.reviewer}
+              disabled={!team.reviewer && !reviewerSeed}
+              onChange={(e) =>
+                onChange({
+                  ...team,
+                  reviewer: e.target.checked ? null : reviewerSeed,
+                })
+              }
+            />
+            Automatic: strongest model from a different AI lab
+          </label>
+          {team.reviewer ? (
+            <div className="flex flex-wrap items-center gap-2">
+              <Picker
+                value={team.reviewer}
+                onChange={(v) => onChange({ ...team, reviewer: v })}
+              />
+              {lead &&
+                labOf(team.reviewer.providerId, team.reviewer.model) ===
+                  labOf(lead.providerId, lead.model) && (
+                  <span className="text-xs text-amber-700 dark:text-amber-300">
+                    Same lab as the lead: the review is not independent.
+                  </span>
+                )}
+            </div>
+          ) : none ? null : (
+            <ReviewerPreview
+              preview={preview.data}
+              loading={leadLoading || preview.isLoading}
+              error={preview.error?.message}
+            />
+          )}
+        </div>
+      </div>
+    </fieldset>
+  );
+}
 function NewRun() {
   const projects = useQuery({ contract, method: "projects", input: null }),
     rpc = useRpc<typeof contract>(),
@@ -356,24 +563,37 @@ function NewRun() {
   const [brief, setBrief] = useState(""),
     [project, setProject] = useState(""),
     [limit, setLimit] = useState(3),
+    [team, setTeam] = useState<Team>({
+      lead: null,
+      worker: null,
+      reviewer: null,
+    }),
     { pending, error, act } = useAction();
   const chosen =
     project ||
     projects.data?.find((p) => p.id === ctx.projectId)?.id ||
     projects.data?.[0]?.id ||
     "";
+  const defaults = useQuery({
+    contract,
+    method: "execution_defaults",
+    input: { projectId: chosen },
+    enabled: Boolean(chosen),
+  });
+  const lead = team.lead ?? defaults.data ?? null;
   return (
-    <section className="mx-auto w-full max-w-xl py-6 md:py-14">
+    <section className="mx-auto w-full max-w-2xl py-6 md:py-14">
       <Icon name="Explore" className="mb-5 size-8 text-muted-foreground" />
       <h1 className="mb-2 font-serif text-3xl font-medium tracking-tight">
         New investigation
       </h1>
       <p className="mb-6 text-sm text-muted-foreground">
-        Give the lead a question. Collectors investigate it in parallel and save
-        cited findings to your vault.
+        The lead plans tickets on a Kanban board. Workers pull them, research
+        with Stagehand and hand results back for review. A model from another
+        AI lab reviews the synthesis before it is published to your vault.
       </p>
       <form
-        className={cn(card, "space-y-4")}
+        className={cn(card, "space-y-5")}
         onSubmit={(e) => {
           e.preventDefault();
           void act(async () => {
@@ -381,6 +601,7 @@ function NewRun() {
               brief,
               projectId: chosen,
               maxCollectors: limit,
+              team: { ...team, lead },
             });
             route(id);
           });
@@ -404,7 +625,10 @@ function NewRun() {
             <select
               className={cn(controlClass, "mt-1")}
               value={chosen}
-              onChange={(e) => setProject(e.target.value)}
+              onChange={(e) => {
+                setProject(e.target.value);
+                setTeam({ lead: null, worker: null, reviewer: null });
+              }}
             >
               {projects.data?.map((p) => (
                 <option value={p.id} key={p.id}>
@@ -414,7 +638,7 @@ function NewRun() {
             </select>
           </label>
           <label className="text-sm">
-            Concurrent collectors
+            Parallel workers
             <select
               className={cn(controlClass, "mt-1")}
               value={limit}
@@ -426,8 +650,21 @@ function NewRun() {
             </select>
           </label>
         </div>
+        {chosen && (
+          <TeamFields
+            projectId={chosen}
+            team={team}
+            lead={lead}
+            leadLoading={!team.lead && defaults.isLoading}
+            onChange={setTeam}
+            leadEditable
+          />
+        )}
         <ErrorText text={error || projects.error?.message} />
-        <Button disabled={pending || !brief.trim() || !chosen} type="submit">
+        <Button
+          disabled={pending || !brief.trim() || !chosen || defaults.isLoading}
+          type="submit"
+        >
           <Icon name="Play" />
           {pending ? "Starting lead…" : "Start investigation"}
         </Button>
@@ -435,42 +672,63 @@ function NewRun() {
     </section>
   );
 }
-function Assignments({ run }: { run: Run }) {
+function TeamCard({ run }: { run: Run }) {
   const rpc = useRpc<typeof contract>(),
-    nav = useBbNavigate(),
+    { pending, error, act } = useAction(),
+    [team, setTeam] = useState<Team>(run.team),
+    [notice, setNotice] = useState("");
+  useEffect(() => setTeam(run.team), [run.team]);
+  const lead =
+    run.team.lead ??
+    run.members.find((m) => m.role === "lead")?.execution ??
+    null;
+  const dirty = JSON.stringify(team) !== JSON.stringify(run.team);
+  return (
+    <section className={card}>
+      <h2 className="mb-3 text-base font-semibold">Team</h2>
+      <TeamFields
+        projectId={run.projectId}
+        team={team}
+        lead={lead}
+        onChange={(t) => {
+          setTeam(t);
+          setNotice("");
+        }}
+        leadEditable={false}
+      />
+      {dirty && (
+        <Button
+          size="sm"
+          className="mt-3"
+          disabled={pending}
+          onClick={() =>
+            void act(async () => {
+              await rpc.call("configure", { runId: run.id, team });
+              setNotice("Applies to workers and reviewers started from now on.");
+            })
+          }
+        >
+          Save team
+        </Button>
+      )}
+      {notice && (
+        <p role="status" className="mt-2 text-xs text-muted-foreground">
+          {notice}
+        </p>
+      )}
+      <ErrorText text={error} />
+    </section>
+  );
+}
+function BoardCard({ run }: { run: Run }) {
+  const board = useBoard(run.id),
+    rpc = useRpc<typeof contract>(),
     [task, setTask] = useState(""),
     { pending, error, act } = useAction();
   return (
     <section className={card}>
-      <h2 className="mb-3 text-base font-semibold">Research threads</h2>
-      <div className="divide-y divide-border">
-        {run.members.map((m) => (
-          <div key={m.id} className="py-3">
-            <div className="flex items-start justify-between gap-3">
-              <div className="flex min-w-0 items-start gap-2">
-                <Icon
-                  name={m.role === "lead" ? "Explore" : "GitBranch"}
-                  className="mt-0.5 size-4 shrink-0"
-                />
-                <button
-                  disabled={!m.threadId}
-                  onClick={() => nav.toThread(m.threadId!)}
-                  className="text-left text-sm font-medium hover:underline"
-                >
-                  {m.role === "lead" ? "Research lead" : m.task}
-                </button>
-              </div>
-              <State state={m.state} />
-            </div>
-            {m.detail && (
-              <details className="ml-6 mt-1 text-xs text-muted-foreground">
-                <summary className="cursor-pointer">Latest update</summary>
-                <p className="mt-2 whitespace-pre-line">{m.detail}</p>
-              </details>
-            )}
-          </div>
-        ))}
-      </div>
+      <h2 className="mb-3 text-base font-semibold">Board</h2>
+      {board.data && <BoardPanel board={board.data} feed={10} />}
       {run.status === "open" && (
         <form
           className="mt-3 flex flex-wrap gap-2"
@@ -484,8 +742,8 @@ function Assignments({ run }: { run: Run }) {
         >
           <Input
             className="min-w-36 flex-1"
-            aria-label="Collector assignment"
-            placeholder="Give a collector a question…"
+            aria-label="New ticket"
+            placeholder="Add a ticket to the backlog…"
             maxLength={4000}
             value={task}
             onChange={(e) => setTask(e.target.value)}
@@ -495,12 +753,51 @@ function Assignments({ run }: { run: Run }) {
             variant="outline"
             disabled={pending || !task.trim() || !run.members[0]?.threadId}
           >
-            <Icon name="GitBranch" />
-            Assign
+            <Icon name="Plus" />
+            Add ticket
           </Button>
         </form>
       )}
-      <ErrorText text={error} />
+      <ErrorText text={error || board.error?.message} />
+    </section>
+  );
+}
+function Assignments({ run }: { run: Run }) {
+  const nav = useBbNavigate();
+  return (
+    <section className={card}>
+      <h2 className="mb-3 text-base font-semibold">Research threads</h2>
+      <div className="divide-y divide-border">
+        {run.members.map((m) => (
+          <div key={m.id} className="py-3">
+            <div className="flex items-start justify-between gap-3">
+              <div className="flex min-w-0 flex-wrap items-center gap-2">
+                <Icon
+                  name={m.role === "collector" ? "GitBranch" : "Explore"}
+                  className="size-4 shrink-0"
+                />
+                <button
+                  disabled={!m.threadId}
+                  onClick={() => nav.toThread(m.threadId!)}
+                  className="text-left text-sm font-medium hover:underline"
+                >
+                  {m.role === "lead"
+                    ? "Research lead"
+                    : memberLabel(run.members, m)}
+                </button>
+                <ExecutionBadge execution={m.execution} />
+              </div>
+              <State state={m.state} />
+            </div>
+            {m.detail && (
+              <details className="ml-6 mt-1 text-xs text-muted-foreground">
+                <summary className="cursor-pointer">Latest update</summary>
+                <p className="mt-2 whitespace-pre-line">{m.detail}</p>
+              </details>
+            )}
+          </div>
+        ))}
+      </div>
     </section>
   );
 }
@@ -510,8 +807,8 @@ function ImageGrid({
   entries: { source: Source; image: SavedImage }[];
 }) {
   const [open, setOpen] = useState<SavedImage | null>(null);
-  const imageUrl = (digest: string) =>
-    "/api/v1/plugins/research/http/image?id=" + digest;
+  const http = useHttp();
+  const imageUrl = (digest: string) => http + "/image?id=" + digest;
   return (
     <>
       <div className="grid gap-4 sm:grid-cols-2 lg:grid-cols-3">
@@ -814,6 +1111,17 @@ function Sources({ run, focus }: { run: Run; focus?: string }) {
     </section>
   );
 }
+function FinalReviews({ run }: { run: Run }) {
+  const board = useBoard(run.reviews.length ? run.id : "");
+  if (!board.data || !run.reviews.length) return null;
+  return (
+    <section className="space-y-2">
+      {[...board.data.reviews].reverse().map((r) => (
+        <ReviewCard key={r.round} board={board.data!} review={r} />
+      ))}
+    </section>
+  );
+}
 function Synthesis({ run }: { run: Run }) {
   const route = useRoute(),
     rpc = useRpc<typeof contract>(),
@@ -860,13 +1168,22 @@ function Synthesis({ run }: { run: Run }) {
               </>
             )}
           </>
+        ) : run.draft ? (
+          <>
+            <p className="mb-2 text-xs font-medium uppercase tracking-wide text-violet-700 dark:text-violet-300">
+              Draft with the final reviewer
+            </p>
+            <p className="text-sm leading-relaxed">{run.draft.overview}</p>
+          </>
         ) : (
           <p className="text-sm text-muted-foreground">
-            The lead will publish findings here after reviewing the sources. The
-            vault already contains the evidence collected so far.
+            The lead will publish findings here after the board is settled and
+            an independent reviewer has approved them. The vault already
+            contains the evidence collected so far.
           </p>
         )}
       </article>
+      <FinalReviews run={run} />
       <section className={card}>
         <h2 className="mb-2 text-base font-semibold">Obsidian vault</h2>
         <p className="mb-2 text-sm">
@@ -927,23 +1244,29 @@ function Activity({ run, short = false }: { run: Run; short?: boolean }) {
   );
 }
 function Overview({ run }: { run: Run }) {
+  const settled = run.tickets.filter((t) =>
+    ["done", "cancelled"].includes(t.status),
+  ).length;
   return (
     <div className="space-y-4">
-      <div className="grid grid-cols-3 divide-x divide-border rounded-xl border border-border bg-muted/30 py-4">
+      <div className="grid grid-cols-2 divide-border rounded-xl border border-border bg-muted/30 py-4 sm:grid-cols-4 sm:divide-x">
         {[
-          [run.collectorCount, "Collectors"],
+          [settled + "/" + run.tickets.length, "Tickets settled"],
+          [run.collectorCount, "Workers"],
           [run.sourceCount, "Sources"],
           [
             run.sources.reduce((n, s) => n + s.notes.length, 0),
             "Evidence notes",
           ],
         ].map(([v, k]) => (
-          <div key={k} className="px-3 md:px-5">
+          <div key={k} className="px-3 py-1 md:px-5">
             <div className="font-mono text-2xl">{v}</div>
             <div className="text-xs text-muted-foreground">{k}</div>
           </div>
         ))}
       </div>
+      <BoardCard run={run} />
+      <TeamCard run={run} />
       <Assignments run={run} />
       <Activity run={run} short />
     </div>
@@ -1056,6 +1379,7 @@ function ThreadDesk({ threadId }: { threadId: string }) {
             run={run}
             initial={run.members.find((m) => m.threadId === threadId)?.id}
           />
+          <BoardCard run={run} />
           <Assignments run={run} />
           <Activity run={run} short />
         </>
@@ -1064,6 +1388,16 @@ function ThreadDesk({ threadId }: { threadId: string }) {
   );
 }
 export default definePluginApp((app) => {
+  // Live components the lead, workers and reviewer embed in their messages.
+  app.slots.messageDirective({ id: "research-board", component: BoardDirective });
+  app.slots.messageDirective({ id: "research-ticket", component: TicketDirective });
+  app.slots.messageDirective({ id: "research-review", component: ReviewDirective });
+  app.slots.messageDirective({ id: "stagehand", component: StagehandDirective });
+  // Always-visible board strip (lead) or browser status (workers).
+  app.slots.experimental_threadHeaderRow({
+    id: "research-board",
+    component: ThreadHeaderRow,
+  });
   app.slots.navPanel({
     id: "desk",
     title: "Research",

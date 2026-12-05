@@ -2,10 +2,27 @@ import { z } from "zod";
 
 export const brief = z.string().trim().min(1).max(4000);
 const id = z.string().min(1).max(128);
+export const execution = z.object({
+  providerId: z.string().trim().min(1).max(64),
+  model: z.string().trim().min(1).max(160),
+  reasoningLevel: z.string().trim().min(1).max(32),
+  serviceTier: z.string().trim().max(32).optional(),
+});
+export type Execution = z.infer<typeof execution>;
+// null lead/worker → BB's project default (workers inherit the lead's choice).
+// null reviewer → automatic: the strongest available model from another lab.
+export const team = z.object({
+  lead: execution.nullable(),
+  worker: execution.nullable(),
+  reviewer: execution.nullable(),
+});
+export type Team = z.infer<typeof team>;
+export const role = z.enum(["lead", "collector", "reviewer"]);
 export const member = z.object({
   id,
   threadId: id.nullable(),
-  role: z.enum(["lead", "collector"]),
+  role,
+  execution: execution.nullable().default(null),
   task: brief,
   state: z.string(),
   detail: z.string(),
@@ -63,13 +80,115 @@ export const reportInput = z.object({
     .max(32),
   gaps: z.array(z.string().trim().min(1).max(800)).max(20),
 });
+export const ticketStatus = z.enum([
+  "todo",
+  "doing",
+  "review",
+  "done",
+  "cancelled",
+]);
+export type TicketStatus = z.infer<typeof ticketStatus>;
+export const ticketEvent = z.object({
+  at: z.string(),
+  kind: z.enum([
+    "created",
+    "claimed",
+    "search",
+    "read",
+    "note",
+    "image",
+    "submitted",
+    "accepted",
+    "rework",
+    "follow-up",
+    "cancelled",
+    "released",
+    "nudged",
+  ]),
+  text: z.string(),
+  memberId: id.nullable(),
+  browseId: id.optional(),
+});
+export const ticketDraft = z.object({
+  title: z.string().trim().min(1).max(160),
+  description: brief,
+});
+export const ticket = ticketDraft.extend({
+  id,
+  status: ticketStatus,
+  parentId: id.nullable(),
+  memberId: id.nullable(),
+  createdAt: z.string(),
+  updatedAt: z.string(),
+  result: z
+    .object({
+      summary: z.string(),
+      sourceIds: z.array(id),
+      openQuestions: z.array(z.string()).default([]),
+    })
+    .nullable(),
+  review: z.string(),
+  nudged: z.boolean().default(false),
+  events: z.array(ticketEvent),
+});
+export type Ticket = z.infer<typeof ticket>;
+export type TicketEvent = z.infer<typeof ticketEvent>;
+// One Stagehand browser session (a search or a page read), kept so the
+// board, headers and in-chat cards can show what the browser is doing.
+export const browse = z.object({
+  id,
+  kind: z.enum(["search", "read"]),
+  memberId: id,
+  ticketId: id.nullable(),
+  target: z.string(),
+  url: z.string().nullable(),
+  title: z.string(),
+  status: z.enum(["running", "done", "failed"]),
+  startedAt: z.string(),
+  finishedAt: z.string().nullable(),
+  offset: z.number(),
+  chars: z.number(),
+  total: z.number(),
+  links: z.number(),
+  images: z.number(),
+  screenshot: z.string().nullable(),
+  sourceId: id.nullable(),
+  results: z.array(z.object({ title: z.string(), url: z.string() })),
+  error: z.string(),
+});
+export type Browse = z.infer<typeof browse>;
+export const reviewIssue = z.object({
+  severity: z.enum(["critical", "major", "minor"]),
+  text: z.string().trim().min(1).max(1200),
+  sourceIds: z.array(id).max(12).default([]),
+});
+export const reviewVerdict = z.object({
+  verdict: z.enum(["approve", "revise"]),
+  summary: z.string().trim().min(1).max(3200),
+  issues: z.array(reviewIssue).max(24),
+});
+export const review = z.object({
+  round: z.number().int().positive(),
+  memberId: id.nullable(),
+  requestedAt: z.string(),
+  completedAt: z.string().nullable(),
+  execution: execution.nullable(),
+  lab: z.string(),
+  leadLab: z.string(),
+  note: z.string(),
+  verdict: reviewVerdict.shape.verdict.nullable(),
+  summary: z.string(),
+  issues: z.array(reviewIssue),
+});
+export type Review = z.infer<typeof review>;
+export const MAX_REVIEW_ROUNDS = 3;
 export const summary = z.object({
   id,
   title: z.string(),
   projectId: id,
   createdAt: z.string(),
   updatedAt: z.string(),
-  status: z.enum(["open", "published"]),
+  status: z.enum(["open", "review", "published"]),
   sourceCount: z.number(),
   collectorCount: z.number(),
 });
@@ -82,6 +201,11 @@ export const runSchema = summary.extend({
   log: z.array(z.object({ at: z.string(), text: z.string() })),
   report: reportInput.nullable(),
   exportError: z.string().nullable(),
+  team: team.default({ lead: null, worker: null, reviewer: null }),
+  tickets: z.array(ticket).default([]),
+  browsing: z.array(browse).default([]),
+  draft: reportInput.nullable().default(null),
+  reviews: z.array(review).default([]),
 });
 export type Run = z.infer<typeof runSchema>;
 export type Member = Run["members"][number];
@@ -100,7 +224,89 @@ export const startInput = z.object({
   projectId: id,
   brief,
   maxCollectors: z.number().int().min(1).max(12),
+  team: team.optional(),
 });
+// Live board projection: everything the Kanban views need without the
+// (potentially large) source excerpts and notes.
+export const boardSchema = z.object({
+  id,
+  title: z.string(),
+  status: summary.shape.status,
+  maxCollectors: z.number(),
+  team,
+  members: z.array(member),
+  tickets: z.array(ticket),
+  browsing: z.array(browse),
+  reviews: z.array(review),
+  sources: z.array(
+    z.object({ id, title: z.string(), url: z.string(), memberId: id }),
+  ),
+});
+export type Board = z.infer<typeof boardSchema>;
+export function toBoard(run: Run): Board {
+  return {
+    id: run.id,
+    title: run.title,
+    status: run.status,
+    maxCollectors: run.maxCollectors,
+    team: run.team,
+    members: run.members,
+    tickets: run.tickets,
+    browsing: run.browsing.slice(-40),
+    reviews: run.reviews,
+    sources: run.sources.map((s) => ({
+      id: s.id,
+      title: sourceTitle(s),
+      url: s.url,
+      memberId: s.memberId,
+    })),
+  };
+}
+
+// Which AI lab trained a model. Model names are checked first because some
+// harnesses (Pi, ACP agents) can route to several vendors.
+const LABS: [RegExp, string][] = [
+  [/claude|opus|sonnet|haiku|fable|anthropic/, "Anthropic"],
+  [/(^|[/:])(gpt|o\d|chatgpt|codex)|openai/, "OpenAI"],
+  [/gemini|gemma|google/, "Google"],
+  [/grok|xai/, "xAI"],
+  [/llama|meta-/, "Meta"],
+  [/mistral|codestral|devstral|magistral/, "Mistral"],
+  [/deepseek/, "DeepSeek"],
+  [/qwen|alibaba/, "Alibaba"],
+  [/kimi|moonshot/, "Moonshot"],
+  [/glm|zhipu|z-ai/, "Zhipu"],
+];
+const PROVIDER_LABS: Record<string, string> = {
+  "claude-code": "Anthropic",
+  codex: "OpenAI",
+  "acp-grok": "xAI",
+  grok: "xAI",
+  gemini: "Google",
+  "acp-gemini": "Google",
+};
+export function labOf(providerId: string, model = "") {
+  const m = model.toLowerCase();
+  for (const [pattern, lab] of LABS) if (pattern.test(m)) return lab;
+  return PROVIDER_LABS[providerId] ?? "Unknown";
+}
+export function memberLabel(
+  members: Pick<Member, "id" | "role">[],
+  member: Pick<Member, "id" | "role">,
+) {
+  if (member.role === "lead") return "Lead";
+  if (member.role === "reviewer") return "Final reviewer";
+  return (
+    "Worker " +
+    (members.filter((m) => m.role === "collector").findIndex((m) => m.id === member.id) + 1)
+  );
+}
+export const COLUMNS: { id: TicketStatus; title: string }[] = [
+  { id: "todo", title: "Backlog" },
+  { id: "doing", title: "In progress" },
+  { id: "review", title: "Review" },
+  { id: "done", title: "Done" },
+];
 const target = z.object({ runId: id, memberId: id });
 export const contract = {
   list: {
@@ -144,8 +350,37 @@ export const contract = {
     input: startInput,
     output: id,
   },
+  board: {
+    experimental_description: "Read the live Kanban board of an investigation.",
+    input: z.object({ id }),
+    output: boardSchema.nullable(),
+    tags: (p: { id: string }) => ["run-" + p.id],
+  },
+  execution_defaults: {
+    experimental_description:
+      "Read BB's default provider, model and effort for a project.",
+    input: z.object({ projectId: id }),
+    output: execution.nullable(),
+  },
+  reviewer_preview: {
+    experimental_description:
+      "Preview the automatic cross-lab final reviewer for a lead selection.",
+    input: z.object({ projectId: id, lead: execution.nullable() }),
+    output: z.object({
+      execution: execution.nullable(),
+      lab: z.string(),
+      leadLab: z.string(),
+      note: z.string(),
+    }),
+  },
+  configure: {
+    experimental_description:
+      "Change the provider, model and effort used for future threads.",
+    input: z.object({ runId: id, team }),
+    output: team,
+  },
   assign: {
-    experimental_description: "Assign a question to a new collector thread.",
+    experimental_description: "Add a ticket to the investigation's board.",
     input: z.object({ runId: id, task: brief }),
     output: id,
   },

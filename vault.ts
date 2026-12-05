@@ -9,6 +9,7 @@ import {
 import { randomUUID } from "node:crypto";
 import { dirname, join } from "node:path";
 import {
+  COLUMNS,
   sourceTitle,
   type Member,
   type Run,
@@ -75,7 +76,14 @@ const sourcePath = (s: Source) => "Sources/" + s.id + "-" + slug(s.title);
 const memberPath = (m: Member) => "Assignments/" + m.id;
 const sourceLink = (s: Source) => link(sourcePath(s), sourceTitle(s));
 const memberLink = (m: Member) =>
-  link(memberPath(m), m.role === "lead" ? "Research lead" : m.task);
+  link(
+    memberPath(m),
+    m.role === "lead"
+      ? "Research lead"
+      : m.role === "reviewer"
+        ? "Final reviewer"
+        : m.task,
+  );
 function frontmatter(fields: Record<string, string | string[]>) {
   return (
     "---\n" +
@@ -157,7 +165,7 @@ export function exportVault(
       "",
       plain(run.brief),
       "",
-      "[[Synthesis]] · [[Source index]] · [[Research log]]" +
+      "[[Synthesis]] · [[Board]] · [[Source index]] · [[Research log]]" +
         (illustrated.length ? " · [[Image gallery]]" : ""),
       "",
       "## Assignments",
@@ -190,6 +198,12 @@ export function exportVault(
           "## Open questions",
           ...run.report.gaps.map((g) => "- " + plain(g)),
         ]
+      : run.draft
+        ? [
+            "A draft synthesis is with the final reviewer.",
+            "",
+            plain(run.draft.overview),
+          ]
       : [
           "The research lead is gathering evidence.",
           "",
@@ -198,6 +212,80 @@ export function exportVault(
           ),
         ]),
   ]);
+  write("Board", { tags: ["research/board"] }, [
+    "# Board",
+    "",
+    "[[Home]] · [[Synthesis]]",
+    "",
+    ...[...COLUMNS, { id: "cancelled" as const, title: "Cancelled" }].flatMap(
+      (col) => {
+        const tickets = run.tickets.filter((t) => t.status === col.id);
+        if (!tickets.length) return [];
+        return [
+          "## " + col.title,
+          "",
+          ...tickets.flatMap((t) => {
+            const worker = t.memberId ? byId.get(t.memberId) : undefined;
+            return [
+              "### " + t.id + " · " + plain(t.title),
+              "",
+              plain(t.description),
+              "",
+              ...(t.parentId ? ["Follow-up of " + t.parentId, ""] : []),
+              ...(worker ? ["Worker · " + memberLink(worker), ""] : []),
+              ...(t.result
+                ? [
+                    "**Result** · " + plain(t.result.summary),
+                    "",
+                    ...t.result.sourceIds
+                      .filter((id) => sourceById.has(id))
+                      .map((id) => "- " + sourceLink(sourceById.get(id)!)),
+                    ...t.result.openQuestions.map(
+                      (q) => "- Open question · " + plain(q),
+                    ),
+                    "",
+                  ]
+                : []),
+              ...(t.review ? ["**Lead review** · " + plain(t.review), ""] : []),
+            ];
+          }),
+        ];
+      },
+    ),
+  ]);
+  if (run.reviews.length)
+    write("Final review", { tags: ["research/review"] }, [
+      "# Final review",
+      "",
+      "[[Home]] · [[Synthesis]]",
+      "",
+      ...run.reviews.flatMap((r) => [
+        "## Round " + r.round + " · " + (r.verdict ?? (r.completedAt ? "no verdict" : "in progress")),
+        "",
+        plain(
+          (r.execution
+            ? r.execution.providerId + " · " + r.execution.model + " · " + r.execution.reasoningLevel
+            : "BB default") +
+            " · " +
+            r.note,
+        ),
+        "",
+        ...(r.summary ? [plain(r.summary), ""] : []),
+        ...r.issues.map(
+          (i) =>
+            "- **" +
+            i.severity +
+            "** " +
+            plain(i.text) +
+            " " +
+            i.sourceIds
+              .filter((id) => sourceById.has(id))
+              .map((id) => sourceLink(sourceById.get(id)!))
+              .join(" · "),
+        ),
+        "",
+      ]),
+    ]);
   write("Source index", { tags: ["research/index"] }, [
     "# Source index",
     "",
