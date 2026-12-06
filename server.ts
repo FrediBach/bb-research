@@ -18,6 +18,7 @@ import {
   toBoard,
   type Browse,
   type Member,
+  type ProviderUsage,
   type Run,
   type SavedImage,
 } from "./contract";
@@ -153,6 +154,66 @@ export default function plugin(bb: BbPluginApi) {
     void desk
       .dispatch(runId)
       .catch((e) => bb.log.warn("Board dispatch failed: " + String(e)));
+  // Subscription usage is account-wide, so one cached read serves every
+  // investigation. BB caches provider responses too; `fresh` forces a re-read
+  // after a capacity event.
+  const usage = {
+    checkedAt: 0,
+    providers: [] as ProviderUsage[],
+    pending: null as Promise<{ checkedAt: number; providers: ProviderUsage[] }> | null,
+  };
+  const USAGE_TTL_MS = 60_000;
+  function readUsage(fresh = false) {
+    if (!fresh && usage.checkedAt && Date.now() - usage.checkedAt < USAGE_TTL_MS)
+      return Promise.resolve({ checkedAt: usage.checkedAt, providers: usage.providers });
+    usage.pending ??= (async () => {
+      try {
+        const raw = await bb.sdk.system.usageLimits({
+          refresh: fresh,
+          signal: AbortSignal.timeout(20_000),
+        });
+        const providers: ProviderUsage[] = [];
+        for (const [providerId, entry] of Object.entries(raw)) {
+          if (entry.status === "ok")
+            providers.push({
+              providerId,
+              status: "ok",
+              planLabel: entry.planLabel,
+              message: "",
+              windows: entry.windows.map((w) => ({
+                label: w.label,
+                usedPercent: Math.max(0, Math.min(100, Math.round(w.usedPercent))),
+                resetsAt: w.resetsAt,
+              })),
+            });
+          else if (entry.status === "error")
+            providers.push({
+              providerId,
+              status: "error",
+              planLabel: entry.planLabel,
+              message: entry.message,
+              windows: [],
+            });
+        }
+        const changed = JSON.stringify(providers) !== JSON.stringify(usage.providers);
+        usage.providers = providers;
+        usage.checkedAt = Date.now();
+        if (changed) bb.rpc.experimental_invalidate(["usage"]);
+        return { checkedAt: usage.checkedAt, providers };
+      } finally {
+        usage.pending = null;
+      }
+    })();
+    return usage.pending;
+  }
+  // Provider errors can arrive on every retry; force at most one fresh read
+  // per window.
+  let forcedAt = 0;
+  const refreshUsage = () => {
+    if (Date.now() - forcedAt < 15_000) return;
+    forcedAt = Date.now();
+    void readUsage(true).catch((e) => bb.log.warn("Usage refresh failed: " + String(e)));
+  };
   const leadOf = (runId: string) => {
     const lead = store.get(runId).members.find((m) => m.role === "lead");
     if (!lead) throw new Error("Start the research lead first.");
@@ -227,6 +288,9 @@ export default function plugin(bb: BbPluginApi) {
     steer: ({ runId, memberId, message }) =>
       desk.steer(runId, memberId, message),
     stop: ({ runId, memberId }) => desk.stop(runId, memberId),
+    pause: ({ runId }) => desk.pauseRun(runId),
+    resume: ({ runId }) => desk.resumeRun(runId),
+    usage: () => readUsage(),
     export: ({ runId }) => repair(runId),
     retry: ({ runId, memberId }) => desk.retry(runId, memberId),
   });
@@ -320,6 +384,7 @@ export default function plugin(bb: BbPluginApi) {
     ({ offset }, { run, member }) => ({
       brief: run.brief,
       status: run.status,
+      paused: run.paused,
       you: { memberId: member.id, role: member.role, name: workerName(run, member) },
       maxWorkers: run.maxCollectors,
       board: boardView(run),
@@ -707,7 +772,9 @@ export default function plugin(bb: BbPluginApi) {
   });
   bb.events.on("turn.failed", (failure) => {
     const detail = capacityFailure(failure);
-    if (detail) later(desk.capacityReached(failure.threadId, detail));
+    if (!detail) return;
+    later(desk.capacityReached(failure.threadId, detail));
+    if (store.forThread(failure.threadId)) refreshUsage();
   });
   bb.events.on("message.queued", ({ entry }) => {
     later(desk.cancelAutomaticWake(entry));
@@ -732,8 +799,10 @@ export default function plugin(bb: BbPluginApi) {
           if (metadata?.eventTypes?.includes("system/thread/interrupted"))
             later(desk.checkManualStop(id, signal));
           if (metadata?.eventTypes?.some((type) =>
-            type === "provider/rateLimits/updated" || type === "provider/error"))
+            type === "provider/rateLimits/updated" || type === "provider/error")) {
             later(desk.checkCapacity(id, signal));
+            if (store.forThread(id)) refreshUsage();
+          }
         },
       });
       try {
@@ -749,6 +818,25 @@ export default function plugin(bb: BbPluginApi) {
     },
   });
 
+  // Keep the floating widget's usage current while research is running.
+  bb.background.service("usage-monitor", {
+    async start(signal) {
+      while (!signal.aborted) {
+        if (store.list().some((r) => r.status !== "published"))
+          await readUsage().catch((e) =>
+            bb.log.warn("Usage refresh failed: " + String(e)),
+          );
+        await new Promise<void>((resolve) => {
+          const timer = setTimeout(resolve, USAGE_TTL_MS);
+          signal.addEventListener("abort", () => {
+            clearTimeout(timer);
+            resolve();
+          }, { once: true });
+        });
+      }
+    },
+  });
+
   const commands = [
     { name: "list", summary: "List investigations", usage: "bb research list" },
     {
@@ -760,6 +848,16 @@ export default function plugin(bb: BbPluginApi) {
       name: "status",
       summary: "Show an investigation and recent activity",
       usage: "bb research status [run-id]",
+    },
+    {
+      name: "pause",
+      summary: "Pause an investigation and stop its threads",
+      usage: "bb research pause <run-id>",
+    },
+    {
+      name: "resume",
+      summary: "Resume a paused or stalled investigation",
+      usage: "bb research resume <run-id>",
     },
     {
       name: "export",
@@ -799,6 +897,8 @@ export default function plugin(bb: BbPluginApi) {
           ),
         );
       if (cmd === "export" && args[0]) return reply(repair(args[0]));
+      if (cmd === "pause" && args[0]) return reply(await desk.pauseRun(args[0]));
+      if (cmd === "resume" && args[0]) return reply(await desk.resumeRun(args[0]));
       if (cmd === "status") {
         const id = args[0] || (ctx.threadId && store.forThread(ctx.threadId));
         if (!id) throw new Error("Pass a run ID from bb research list.");
@@ -807,6 +907,7 @@ export default function plugin(bb: BbPluginApi) {
           id,
           title: run.title,
           status: run.status,
+          paused: run.paused,
           vault: run.vault,
           members: run.members,
           sourceCount: run.sourceCount,

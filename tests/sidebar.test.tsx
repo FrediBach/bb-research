@@ -14,6 +14,7 @@ it("steers a selected collector from the route sidebar and navigates to its evid
     brief: "Research question",
     projectId: "p",
     status: "open",
+    paused: false,
     createdAt: now,
     updatedAt: now,
     vault: "/tmp/test",
@@ -107,6 +108,7 @@ const board: Board = {
   id: "run",
   title: "Poster history",
   status: "open",
+  paused: false,
   maxCollectors: 2,
   team: { lead: null, worker: null, reviewer: null },
   members: [

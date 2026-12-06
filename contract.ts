@@ -194,6 +194,8 @@ export const summary = z.object({
   status: z.enum(["open", "review", "published"]),
   sourceCount: z.number(),
   collectorCount: z.number(),
+  // Researcher-requested pause: no automatic worker dispatch until resumed.
+  paused: z.boolean().default(false),
 });
 export const runSchema = summary.extend({
   brief,
@@ -235,6 +237,7 @@ export const boardSchema = z.object({
   id,
   title: z.string(),
   status: summary.shape.status,
+  paused: summary.shape.paused,
   maxCollectors: z.number(),
   team,
   members: z.array(member),
@@ -251,6 +254,7 @@ export function toBoard(run: Run): Board {
     id: run.id,
     title: run.title,
     status: run.status,
+    paused: run.paused,
     maxCollectors: run.maxCollectors,
     team: run.team,
     members: run.members,
@@ -309,6 +313,69 @@ export function memberStatus(m: Member) {
   if (m.paused === "capacity") return "Paused · capacity limit";
   return m.paused === "manual" ? "Paused by researcher" : m.state;
 }
+// Capacity pauses record the provider's reset time in the member detail.
+export function resetOf(detail: string): number | null {
+  const iso = detail.match(/Resets (\d{4}-\d{2}-\d{2}T[\d:.]+Z)/)?.[1];
+  const at = iso ? Date.parse(iso) : NaN;
+  return Number.isFinite(at) ? at : null;
+}
+export const WORKING = ["pending", "starting", "active", "stopping", "launching"];
+// Nobody working for this long while work remains means the run stalled.
+// Shorter gaps are normal hand-offs (a worker settles, BB wakes the lead).
+export const STALL_GRACE_MS = 90_000;
+export type Health = {
+  state: "running" | "limited" | "paused" | "stalled" | "done";
+  text: string;
+  resetsAt: number | null;
+};
+export function healthOf(
+  board: Pick<Board, "status" | "paused" | "members">,
+  now = Date.now(),
+): Health {
+  if (board.status === "published")
+    return { state: "done", text: "Published", resetsAt: null };
+  const live = board.members.filter(
+    (m) => m.state !== "archived" && m.state !== "deleted",
+  );
+  const limited = live.filter((m) => m.paused === "capacity");
+  const resets = limited.map((m) => resetOf(m.detail)).filter((t) => t !== null);
+  const resetsAt = resets.length ? Math.max(...resets) : null;
+  if (board.paused)
+    return { state: "paused", text: "Paused by researcher", resetsAt };
+  const working = live.filter((m) => !m.paused && WORKING.includes(m.state));
+  if (!working.length) {
+    if (limited.length)
+      return { state: "stalled", text: "Stalled · provider limit reached", resetsAt };
+    const last = Math.max(0, ...board.members.map((m) => m.observedAt));
+    if (now - last >= STALL_GRACE_MS)
+      return {
+        state: "stalled",
+        text: live.some((m) => m.paused) ? "Stalled · threads paused" : "Stalled · no thread is working",
+        resetsAt,
+      };
+  }
+  if (limited.length)
+    return {
+      state: "limited",
+      text: limited.length + " paused · provider limit",
+      resetsAt,
+    };
+  return { state: "running", text: "Running", resetsAt: null };
+}
+// Subscription usage of a provider account, as reported by BB.
+export const usageWindow = z.object({
+  label: z.string(),
+  usedPercent: z.number(),
+  resetsAt: z.string().nullable(),
+});
+export const providerUsage = z.object({
+  providerId: z.string(),
+  status: z.enum(["ok", "error"]),
+  planLabel: z.string().nullable(),
+  message: z.string(),
+  windows: z.array(usageWindow),
+});
+export type ProviderUsage = z.infer<typeof providerUsage>;
 export const COLUMNS: { id: TicketStatus; title: string }[] = [
   { id: "todo", title: "Backlog" },
   { id: "doing", title: "In progress" },
@@ -406,6 +473,28 @@ export const contract = {
     experimental_description: "Stop the selected research thread.",
     input: target,
     output: z.string(),
+  },
+  pause: {
+    experimental_description:
+      "Pause an investigation: stop its threads and hold the backlog.",
+    input: z.object({ runId: id }),
+    output: z.string(),
+  },
+  resume: {
+    experimental_description:
+      "Resume a paused or stalled investigation: unpause its threads, prompt the lead, and dispatch workers.",
+    input: z.object({ runId: id }),
+    output: z.string(),
+  },
+  usage: {
+    experimental_description:
+      "Read subscription usage windows of the providers on this BB server.",
+    input: z.null(),
+    output: z.object({
+      checkedAt: z.number(),
+      providers: z.array(providerUsage),
+    }),
+    tags: () => ["usage"],
   },
   export: {
     experimental_description: "Regenerate the investigation vault.",

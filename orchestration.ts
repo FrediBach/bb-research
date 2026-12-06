@@ -13,6 +13,7 @@ import {
   type reportInput,
   type reviewVerdict,
   type startInput,
+  WORKING,
 } from "./contract";
 import { slug } from "./vault";
 import { Store, record } from "./store";
@@ -39,9 +40,7 @@ type Thread = Pick<
   | "status"
 >;
 type QueuedMessage = Awaited<ReturnType<BbPluginApi["sdk"]["threads"]["queue"]["list"]>>[number];
-export const active = (m: Member) =>
-  !m.paused &&
-  ["pending", "starting", "active", "stopping", "launching"].includes(m.state);
+export const active = (m: Member) => !m.paused && WORKING.includes(m.state);
 const gone = (m: Member) =>
   !m.threadId || ["archived", "deleted", "failed"].includes(m.state);
 export function target(run: Run, memberId: string) {
@@ -124,6 +123,7 @@ export class Desk {
       createdAt: now,
       updatedAt: now,
       status: "open",
+      paused: false,
       vault: join(
         root,
         now.slice(0, 10) + "-" + slug(title) + "-" + id.slice(0, 8),
@@ -312,7 +312,7 @@ export class Desk {
     return this.serial(runId, async () => {
       if (this.reconciling) return;
       const run = this.store.get(runId);
-      if (run.status !== "open") return;
+      if (run.status !== "open" || run.paused) return;
       if (!run.members.some((m) => m.role === "lead" && m.threadId)) return;
       const todo = run.tickets.filter((t) => t.status === "todo").length;
       if (!todo) return;
@@ -1049,6 +1049,87 @@ export class Desk {
       );
     }
   }
+  // Pause the whole investigation: every thread stops, held tickets return to
+  // the backlog, and no worker is woken or started until the researcher resumes.
+  async pauseRun(runId: string) {
+    const run = this.store.get(runId);
+    if (run.status === "published")
+      throw new Error("This investigation is already published.");
+    const members = run.members.filter(
+      (m) => m.threadId && m.state !== "archived" && m.state !== "deleted",
+    );
+    if (!run.paused) record(run, "Investigation paused by researcher");
+    run.paused = true;
+    for (const m of members)
+      if (!m.paused) this.pauseMember(run, m, "manual", "Paused by researcher.");
+    this.store.save(run);
+    const results = await Promise.allSettled(
+      members.map((m) =>
+        WORKING.includes(m.state) || m.state === "error"
+          ? this.interrupt(runId, m.id)
+          : this.cancelAutomaticWakes(m.threadId!),
+      ),
+    );
+    const failure = results.find((r) => r.status === "rejected");
+    if (failure)
+      throw new Error(
+        "Investigation paused. BB could not confirm every thread stopped. Choose Pause again to retry. " +
+          messageOf(failure.reason),
+      );
+    return "paused";
+  }
+
+  // Resume a paused investigation, or restart one that stalled (every
+  // thread idle or parked on a provider limit while work remains).
+  async resumeRun(runId: string) {
+    const run = this.store.get(runId);
+    if (run.status === "published")
+      throw new Error("This investigation is published. Send the lead a direction to reopen it.");
+    if (run.members.some((m) => this.interrupts.has(m.id)))
+      throw new Error("BB is still stopping a thread. Try again once it finishes.");
+    const stalled = !run.members.some(active);
+    const verb = run.paused ? "resumed" : "restarted";
+    record(run, run.paused ? "Investigation resumed by researcher" : "Investigation restarted by researcher");
+    run.paused = false;
+    const now = Date.now();
+    const lead = run.members.find((m) => m.role === "lead");
+    const leadPaused = Boolean(lead?.paused);
+    for (const m of run.members) {
+      if (!m.paused || m.role === "lead") continue;
+      // Workers wait idle for dispatch; a reviewer is reused by the next round.
+      delete m.paused;
+      m.resumedAt = now;
+      m.detail = "";
+    }
+    this.store.save(run);
+    try {
+      await this.restartThreads(run, verb, leadPaused, stalled);
+    } finally {
+      // Workers resume even if BB could not deliver the lead's prompt.
+      await this.dispatch(runId);
+    }
+    return verb;
+  }
+  private async restartThreads(run: Run, verb: string, leadPaused: boolean, stalled: boolean) {
+    const runId = run.id;
+    const lead = run.members.find((m) => m.role === "lead");
+    if (lead && !lead.threadId && lead.state === "failed") {
+      await this.retry(runId, lead.id);
+      return;
+    }
+    const pending = findLast(run.reviews, (r) => !r.completedAt);
+    const reviewer = pending?.memberId ? run.members.find((m) => m.id === pending.memberId) : undefined;
+    if (run.status === "review" && reviewer && !gone(reviewer) && !active(reviewer)) {
+      await this.steer(runId, reviewer.id,
+        "The researcher restarted the final review. Continue verifying the draft with research_status and call research_review_submit.");
+    } else if (lead?.threadId && !gone(lead) && (leadPaused || (stalled && !active(lead)))) {
+      await this.steer(runId, lead.id,
+        "The researcher " + verb + " this investigation. " +
+          "Call research_status, then continue: review tickets waiting in Review, plan tickets for any remaining gaps, " +
+          "or call research_publish once every ticket is done or cancelled. Workers pick up backlog tickets automatically.");
+    }
+  }
+
   async reconcile(signal: AbortSignal) {
     this.reconciling = true;
     try {

@@ -16,7 +16,7 @@ import {
 } from "@get-bb/plugin-sdk/testing";
 import plugin from "../server";
 import { readPage } from "../browser";
-import { labOf, type Board, type Run } from "../contract";
+import { healthOf, labOf, type Board, type Run } from "../contract";
 
 vi.mock("../media", async (importOriginal) => ({
   ...(await importOriginal<typeof import("../media")>()),
@@ -775,4 +775,114 @@ it("collects source-bound image files, deduplicates concurrent saves, and restor
   rmSync(join(run.vault, relative));
   await rpc("export", { runId });
   expect(readFileSync(join(run.vault, relative))).toEqual(bytes);
+});
+
+it("pauses a whole investigation, holds the backlog, and resumes it", async () => {
+  const { joined, harness, rpc, start, get, tool } = setup(),
+    id = await start();
+  await tool("t0", "research_tickets_create", {
+    tickets: [{ title: "Data", description: "Find data." }],
+  });
+  await joined("t1");
+  await tool("t1", "research_claim", {});
+  harness.sdk.stub("threads.stop", async () => ({ ok: true, status: "idle" }));
+  expect(await rpc("pause", { runId: id })).toBe("paused");
+  let run = await get(id);
+  expect(run.paused).toBe(true);
+  expect(run.members.map((m) => [m.paused, m.state])).toEqual([
+    ["manual", "idle"],
+    ["manual", "idle"],
+  ]);
+  expect(run.tickets[0].status).toBe("todo");
+  expect(harness.sdk.callsTo("threads.stop")).toHaveLength(2);
+  expect((await rpc("list", null) as Run[])[0].paused).toBe(true);
+
+  // New backlog work waits while the investigation is paused.
+  await rpc("assign", { runId: id, task: "More data" });
+  await new Promise((r) => setTimeout(r, 20));
+  expect(harness.sdk.callsTo("threads.spawn")).toHaveLength(2);
+  expect(harness.sdk.callsTo("threads.send")).toHaveLength(0);
+  await expect(tool("t1", "research_claim", {})).rejects.toThrow(/paused/);
+
+  expect(await rpc("resume", { runId: id })).toBe("resumed");
+  run = await get(id);
+  expect(run.paused).toBe(false);
+  expect(run.members.every((m) => !m.paused)).toBe(true);
+  const sends = harness.sdk.callsTo("threads.send").map(
+    ([a]) => a as { threadId: string; input: { text: string }[] },
+  );
+  expect(sends.map((s) => s.threadId)).toEqual(["t0", "t1"]);
+  expect(sends[0].input[0].text).toMatch(/resumed this investigation/);
+  expect((await tool("t1", "research_claim", {})).ticket.id).toBe("T-1");
+  expect(run.log.map((l) => l.text)).toEqual(expect.arrayContaining([
+    "Investigation paused by researcher",
+    "Investigation resumed by researcher",
+  ]));
+});
+
+it("restarts an investigation that stalled on a provider limit", async () => {
+  const { joined, harness, threads, rpc, start, get, tool } = setup(),
+    id = await start();
+  await tool("t0", "research_tickets_create", {
+    tickets: [{ title: "Data", description: "Find data." }],
+  });
+  await joined("t1");
+  await tool("t1", "research_claim", {});
+  harness.sdk.stub("threads.stop", async () => ({ ok: true, status: "idle" }));
+  const errorInfo = { category: "rate-limit" as const, providerCode: "rate_limit_event", httpStatusCode: 429 };
+  await harness.behavior.emitThreadEvent("turn.failed", makeTurnFailedEvent({ threadId: "t1", errorInfo }));
+  await vi.waitFor(async () =>
+    expect((await get(id)).members[1]).toMatchObject({ paused: "capacity", state: "idle" }));
+  await harness.behavior.emitThreadEvent("thread.idle", {
+    thread: { ...threads.get("t0")!, status: "idle", updatedAt: 30 },
+    lastAssistantText: "Waiting for the workers.",
+  });
+  await vi.waitFor(async () => expect((await get(id)).members[0].state).toBe("idle"));
+  const board = await rpc("board", { id }) as Board;
+  expect(healthOf(board, Date.now())).toMatchObject({
+    state: "stalled",
+    text: "Stalled · provider limit reached",
+  });
+  expect(harness.sdk.callsTo("threads.send")).toHaveLength(0);
+
+  expect(await rpc("resume", { runId: id })).toBe("restarted");
+  const run = await get(id);
+  expect(run.members[1].paused).toBeUndefined();
+  expect(run.members[1].resumedAt).toBeGreaterThan(0);
+  const sends = harness.sdk.callsTo("threads.send").map(
+    ([a]) => a as { threadId: string; input: { text: string }[] },
+  );
+  expect(sends.map((s) => s.threadId)).toEqual(["t0", "t1"]);
+  expect(sends[0].input[0].text).toMatch(/restarted this investigation/);
+  expect(healthOf(await rpc("board", { id }) as Board).state).toBe("running");
+  await expect(rpc("resume", { runId: id })).resolves.toBe("restarted");
+  expect(harness.sdk.callsTo("threads.send")).toHaveLength(2);
+});
+
+it("reports provider usage windows and caches the read", async () => {
+  const { harness, rpc } = setup();
+  harness.sdk.stub("system.usageLimits", async () => ({
+    "claude-code": {
+      status: "ok",
+      accountEmail: "me@example.org",
+      planLabel: "Pro",
+      windows: [{ label: "Current session", usedPercent: 97.4, resetsAt: "2026-12-06T16:49:59.979Z" }],
+    },
+    codex: { status: "error", message: "Token expired", accountEmail: null, planLabel: null },
+    "acp-grok": { status: "not_installed" },
+  }));
+  const usage = await rpc("usage", null) as { providers: unknown[]; checkedAt: number };
+  expect(usage.providers).toEqual([
+    {
+      providerId: "claude-code",
+      status: "ok",
+      planLabel: "Pro",
+      message: "",
+      windows: [{ label: "Current session", usedPercent: 97, resetsAt: "2026-12-06T16:49:59.979Z" }],
+    },
+    { providerId: "codex", status: "error", planLabel: null, message: "Token expired", windows: [] },
+  ]);
+  expect(usage.checkedAt).toBeGreaterThan(0);
+  await rpc("usage", null);
+  expect(harness.sdk.callsTo("system.usageLimits")).toHaveLength(1);
 });

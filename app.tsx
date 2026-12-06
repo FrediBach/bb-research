@@ -39,7 +39,13 @@ import {
   useBoard,
   useHttp,
 } from "./kanban";
-import { ResearchWidget } from "./widget";
+import {
+  providersOf,
+  ResearchWidget,
+  RunControls,
+  UsagePanel,
+  useTick,
+} from "./widget";
 
 const sections = [
   { id: "overview", title: "Overview", icon: "GridView" },
@@ -1256,11 +1262,21 @@ function Activity({ run, short = false }: { run: Run; short?: boolean }) {
   );
 }
 function Overview({ run }: { run: Run }) {
+  const now = useTick(15_000);
   const settled = run.tickets.filter((t) =>
     ["done", "cancelled"].includes(t.status),
   ).length;
+  const open = run.status !== "published";
   return (
     <div className="space-y-4">
+      {open && (
+        <RunControls
+          board={run}
+          now={now}
+          verbose
+          className="rounded-xl border border-border px-3 py-2"
+        />
+      )}
       <div className="grid grid-cols-2 divide-border rounded-xl border border-border bg-muted/30 py-4 sm:grid-cols-4 sm:divide-x">
         {[
           [settled + "/" + run.tickets.length, "Tickets settled"],
@@ -1279,6 +1295,21 @@ function Overview({ run }: { run: Run }) {
       </div>
       <BoardCard run={run} />
       <TeamCard run={run} />
+      {open && (
+        <div className="rounded-xl border border-border">
+          <UsagePanel
+            providerIds={providersOf(run)}
+            limited={
+              new Set(
+                run.members.flatMap((m) =>
+                  m.paused === "capacity" && m.providerId ? [m.providerId] : [],
+                ),
+              )
+            }
+            now={now}
+          />
+        </div>
+      )}
       <Assignments run={run} />
       <Activity run={run} short />
     </div>

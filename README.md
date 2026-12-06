@@ -25,11 +25,25 @@ Open **Research** in BB's navigation. Under Settings → Plugins → Research, o
 7. Open **Synthesis** for the lead's report. Each finding links to its source records. A new direction from the desk reopens a published investigation. The previous synthesis remains readable while the team works on a revision.
 8. In Obsidian, use **Open folder as vault** on the directory shown under **Synthesis**. The vault updates during the investigation.
 
-When a provider reaches a usage limit, Research pauses the affected thread, clears its automatic retries, and returns its unfinished ticket to the backlog. The thread’s latest update includes the reset time when the provider supplies one. After capacity returns, select the thread and choose **Send direction** to resume it. To continue the backlog on another provider, change the worker provider under **Team**. Pauses survive a plugin reload. If BB is still stopping a thread, **Stop** remains available for another attempt.
+When a provider reaches a usage limit, Research pauses the affected thread, clears its automatic retries, and returns its unfinished ticket to the backlog. The thread’s latest update includes the reset time when the provider supplies one. After capacity returns, select the thread and choose **Send direction** to resume it, or choose **Restart** for the whole investigation. To continue the backlog on another provider, change the worker provider under **Team**. Pauses survive a plugin reload. If BB is still stopping a thread, **Stop** remains available for another attempt.
+
+### Pause, resume, and restart
+
+The floating progress widget and **Overview** show each investigation's health and the controls for it:
+
+- **Pause** stops every thread of the investigation, cancels their automatic retries, and returns held tickets to the backlog. No worker is woken or started while it is paused, even when tickets are added. A direction sent to one thread resumes only that thread.
+- **Resume** unpauses the threads, prompts the lead to continue from the board, and dispatches workers to the backlog.
+- **Restart** appears when an investigation has **stalled**: no thread has worked for 90 seconds while the investigation is unpublished, or every working thread is parked on a provider limit. Restart unpauses the threads, prompts the idle lead (or continues an interrupted final review), and dispatches workers. A thread whose provider limit has not reset yet pauses again with the new reset time.
+
+The widget header flags stalled and paused investigations, also while collapsed. `bb research pause <run-id>` and `bb research resume <run-id>` do the same from the CLI.
+
+### Provider usage
+
+Under the investigations, the widget's **Usage** section lists the providers the running investigations use: the lead, worker, and reviewer harnesses, and those selected under **Team** for future threads. Each subscription window (for example the current session or the weekly limit) shows the percent used and the time until it resets, amber from 80% and red at the limit. **Limit reached** marks a provider on which a thread is paused. Usage comes from BB's provider accounts on the BB server. It refreshes every minute while research runs and immediately after a provider reports a limit. **Overview** shows the same panel for its investigation.
 
 ### Live views in threads
 
-- **Floating progress widget:** on every screen, a small card lists each running investigation with its phase (Planning, Researching, Synthesizing, Final review), percent of tickets done, column counts, and what each worker is doing. Click a title to open it. Drag the header to move the card, or collapse it to a single line. Investigations that publish while you watch stay listed until you dismiss them. The card is hidden when nothing is running.
+- **Floating progress widget:** on every screen, a small card lists each running investigation with its phase (Planning, Researching, Synthesizing, Final review), percent of tickets done, column counts, what each worker is doing, its health with **Pause**, **Resume**, or **Restart**, and provider usage. Click a title to open it. Drag the header to move the card, or collapse it to a single line. Investigations that publish while you watch stay listed until you dismiss them. The card is hidden when nothing is running.
 - **Lead thread:** a board strip under the thread header shows column counts, a progress bar, and what each worker is doing. Expand it for the full board, the activity feed, and the latest review.
 - **Worker threads:** the header shows the claimed ticket and the live Stagehand session, with a screenshot thumbnail.
 - **In messages:** tool results return directives that agents place in their replies. BB renders them as live components: `::research-board` (board), `::research-ticket` (ticket card and history), `::stagehand` (browser card with URL, screenshot, read progress, or search results), and `::research-review` (verdict, lab pairing, and issues).
@@ -62,6 +76,8 @@ Image discovery includes rendered images, responsive and lazy-loaded sources, di
 bb research start "Research question"
 bb research list
 bb research status <run-id>
+bb research pause <run-id>
+bb research resume <run-id>
 bb research export <run-id>
 ```
 

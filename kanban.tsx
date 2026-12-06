@@ -46,7 +46,7 @@ export function useHttp() {
   return "/api/v1/plugins/" + usePluginId() + "/http";
 }
 // Full provider records carry the logo; an id-only record shows a generic glyph.
-function ProviderGlyph({ id, className }: { id: string; className?: string }) {
+export function ProviderGlyph({ id, className }: { id: string; className?: string }) {
   const { providers } = useProviders();
   return (
     <ProviderIcon
