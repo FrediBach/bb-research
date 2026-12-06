@@ -27,6 +27,7 @@ Open **Research** in BB's navigation. Under Settings → Plugins → Research, o
 
 ### Live views in threads
 
+- **Floating progress widget:** on every screen, a small card lists each running investigation with its phase (Planning, Researching, Synthesizing, Final review), percent of tickets done, column counts, and what each worker is doing. Click a title to open it. Drag the header to move the card, or collapse it to a single line. Investigations that publish while you watch stay listed until you dismiss them. The card is hidden when nothing is running.
 - **Lead thread:** a board strip under the thread header shows column counts, a progress bar, and what each worker is doing. Expand it for the full board, the activity feed, and the latest review.
 - **Worker threads:** the header shows the claimed ticket and the live Stagehand session, with a screenshot thumbnail.
 - **In messages:** tool results return directives that agents place in their replies. BB renders them as live components: `::research-board` (board), `::research-ticket` (ticket card and history), `::stagehand` (browser card with URL, screenshot, read progress, or search results), and `::research-review` (verdict, lab pairing, and issues).

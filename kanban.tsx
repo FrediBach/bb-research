@@ -771,7 +771,7 @@ export function BoardSummary({ board }: { board: Board }) {
   );
 }
 // Live work in flight: one line per worker with a ticket.
-function InFlight({ board }: { board: Board }) {
+export function InFlight({ board }: { board: Board }) {
   const doing = board.tickets.filter((t) => t.status === "doing");
   if (!doing.length) return null;
   return (

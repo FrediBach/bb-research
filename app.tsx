@@ -38,6 +38,7 @@ import {
   useBoard,
   useHttp,
 } from "./kanban";
+import { ResearchWidget } from "./widget";
 
 const sections = [
   { id: "overview", title: "Overview", icon: "GridView" },
@@ -1397,6 +1398,11 @@ export default definePluginApp((app) => {
   app.slots.experimental_threadHeaderRow({
     id: "research-board",
     component: ThreadHeaderRow,
+  });
+  // Floating progress widget, visible on every route while research runs.
+  app.slots.experimental_appOverlay({
+    id: "research-progress",
+    component: ResearchWidget,
   });
   app.slots.navPanel({
     id: "desk",
