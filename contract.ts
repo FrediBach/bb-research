@@ -22,9 +22,12 @@ export const member = z.object({
   id,
   threadId: id.nullable(),
   role,
+  providerId: z.string().optional(),
   execution: execution.nullable().default(null),
   task: brief,
   state: z.string(),
+  paused: z.enum(["manual", "capacity"]).optional(),
+  resumedAt: z.number().optional(),
   detail: z.string(),
   observedAt: z.number(),
 });
@@ -300,6 +303,11 @@ export function memberLabel(
     "Worker " +
     (members.filter((m) => m.role === "collector").findIndex((m) => m.id === member.id) + 1)
   );
+}
+export function memberStatus(m: Member) {
+  if (m.state === "archived" || m.state === "deleted") return m.state;
+  if (m.paused === "capacity") return "Paused · capacity limit";
+  return m.paused === "manual" ? "Paused by researcher" : m.state;
 }
 export const COLUMNS: { id: TicketStatus; title: string }[] = [
   { id: "todo", title: "Backlog" },

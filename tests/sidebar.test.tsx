@@ -45,7 +45,8 @@ it("steers a selected collector from the route sidebar and navigates to its evid
         threadId: "t1",
         role: "collector",
         task: "Check data",
-        state: "active",
+        state: "error",
+        paused: "capacity",
         detail: "",
         observedAt: 0,
         execution: null,
@@ -61,6 +62,7 @@ it("steers a selected collector from the route sidebar and navigates to its evid
         run: () => run,
         list: () => [run],
         steer: () => "sent",
+        stop: () => "stopping",
       },
     },
   );
@@ -69,6 +71,15 @@ it("steers a selected collector from the route sidebar and navigates to its evid
     fireEvent.change(slot.getByLabelText("Thread to steer"), {
       target: { value: "worker" },
     });
+    expect(slot.getByText(/Paused · capacity limit/)).toBeTruthy();
+    fireEvent.click(slot.getByText("Stop"));
+    await slot.findByText(/BB is still stopping the thread/);
+    expect(slot.inspection.rpcCalls).toContainEqual(
+      expect.objectContaining({
+        method: "stop",
+        input: { runId: "run", memberId: "worker" },
+      }),
+    );
     fireEvent.click(slot.getByText("Check primary sources"));
     fireEvent.click(slot.getByText("Send direction"));
     await slot.findByText("Direction sent.");

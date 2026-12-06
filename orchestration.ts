@@ -16,6 +16,7 @@ import {
 } from "./contract";
 import { slug } from "./vault";
 import { Store, record } from "./store";
+import { capacityText, readCapacity } from "./capacity";
 import {
   directive,
   event,
@@ -34,9 +35,12 @@ type Thread = Pick<
   | "deletedAt"
   | "archivedAt"
   | "originPluginId"
+  | "providerId"
   | "status"
 >;
+type QueuedMessage = Awaited<ReturnType<BbPluginApi["sdk"]["threads"]["queue"]["list"]>>[number];
 export const active = (m: Member) =>
+  !m.paused &&
   ["pending", "starting", "active", "stopping", "launching"].includes(m.state);
 const gone = (m: Member) =>
   !m.threadId || ["archived", "deleted", "failed"].includes(m.state);
@@ -86,9 +90,8 @@ const PROMPTS = {
 
 export class Desk {
   private chains = new Map<string, Promise<unknown>>();
-  // Members the researcher stopped; the dispatcher leaves them alone until
-  // they receive a direction.
-  private paused = new Set<string>();
+  private reconciling = false;
+  private interrupts = new Map<string, Promise<string>>();
   constructor(
     readonly bb: BbPluginApi,
     readonly store: Store,
@@ -194,6 +197,13 @@ export class Desk {
       opts.execution !== undefined
         ? opts.execution
         : this.executionFor(run, role);
+    const providerId = execution?.providerId ?? lead?.providerId;
+    if (role === "reviewer" && !opts.retryId && run.members.some((m) =>
+      m.role === "reviewer" && m.paused === "capacity" &&
+      !["archived", "deleted"].includes(m.state) && m.providerId === providerId))
+      throw new Error(
+        "The final reviewer reached its provider limit. Resume it after the reset or choose another reviewer provider.",
+      );
     const m: Member = opts.retryId
       ? target(run, opts.retryId)
       : {
@@ -207,8 +217,10 @@ export class Desk {
           execution,
         };
     m.state = "launching";
+    delete m.paused;
     m.detail = "";
     m.execution = execution;
+    m.providerId = providerId;
     if (!opts.retryId) run.members.push(m);
     if (role === "collector" && !opts.retryId) m.task = workerName(run, m);
     record(
@@ -274,6 +286,7 @@ export class Desk {
       if (!member.threadId) {
         member.state = "failed";
         member.detail = messageOf(error);
+        if (capacityText(member.detail)) member.paused = "capacity";
         record(fresh, "Could not start " + role + " · " + member.detail);
         this.store.save(fresh);
       }
@@ -282,10 +295,22 @@ export class Desk {
     return m.id;
   }
 
-  // Keep the board moving: wake idle workers and open new worker threads
-  // (up to the concurrency limit) while backlog tickets are unclaimed.
+  private workerSlots(run: Run, providerId: string | undefined, worker?: Member) {
+    let slots = run.maxCollectors;
+    for (const member of run.members) {
+      if (!member.paused || ["archived", "deleted"].includes(member.state)) continue;
+      if ((member.providerId ?? member.execution?.providerId) !== providerId) continue;
+      // An explicitly resumed worker can keep taking tickets. Other members
+      // on the exhausted provider stay parked until the researcher resumes them.
+      if (member.paused === "capacity" && !worker?.resumedAt) return 0;
+      if (member.role === "collector" && member.paused === "manual") slots--;
+    }
+    return slots;
+  }
+
   dispatch(runId: string) {
     return this.serial(runId, async () => {
+      if (this.reconciling) return;
       const run = this.store.get(runId);
       if (run.status !== "open") return;
       if (!run.members.some((m) => m.role === "lead" && m.threadId)) return;
@@ -301,11 +326,12 @@ export class Desk {
         (m) =>
           m.threadId &&
           ["idle", "error"].includes(m.state) &&
-          !this.paused.has(m.id) &&
+          !m.paused &&
           !heldBy(run, m.id),
       );
       for (const m of idle) {
         if (needed <= 0 || busy >= run.maxCollectors) break;
+        if (busy >= this.workerSlots(this.store.get(runId), m.providerId, m)) continue;
         if (
           await this.wake(
             runId,
@@ -318,6 +344,12 @@ export class Desk {
         }
       }
       while (needed > 0 && busy < run.maxCollectors) {
+        // Replacing a worker on an exhausted provider would start a retry loop.
+        const fresh = this.store.get(runId);
+        const provider =
+          this.executionFor(fresh, "collector")?.providerId ??
+          fresh.members.find((m) => m.role === "lead")?.providerId;
+        if (busy >= this.workerSlots(fresh, provider)) break;
         try {
           await this.launch(runId, "collector", "Board worker");
         } catch (error) {
@@ -332,7 +364,7 @@ export class Desk {
   private async wake(runId: string, memberId: string, text: string) {
     const run = this.store.get(runId),
       m = target(run, memberId);
-    if (gone(m)) return false;
+    if (gone(m) || m.paused) return false;
     const previous = m.state;
     m.state = "pending";
     this.store.save(run);
@@ -346,7 +378,13 @@ export class Desk {
     } catch (error) {
       const fresh = this.store.get(runId),
         member = target(fresh, memberId);
-      if (member.state === "pending") member.state = previous;
+      if (!member.paused && member.state === "pending") member.state = previous;
+      const capacity = capacityText(messageOf(error));
+      if (capacity && !member.paused) {
+        this.pauseMember(fresh, member, "capacity", capacity);
+        await this.interrupt(runId, memberId);
+        return false;
+      }
       record(fresh, "Could not wake " + member.task + " · " + messageOf(error));
       this.store.save(fresh);
       return false;
@@ -357,12 +395,15 @@ export class Desk {
   async settled(threadId: string, lastText: string) {
     const runId = this.store.forThread(threadId);
     if (!runId) return;
+    if (await this.checkManualStop(threadId)) return;
+    const capacity = capacityText(lastText);
+    if (capacity) return this.capacityReached(threadId, capacity);
     await this.serial(runId, async () => {
       const run = this.store.get(runId),
         m = run.members.find((m) => m.threadId === threadId);
-      if (!m) return;
+      if (!m || m.paused) return;
       if (m.role === "reviewer") return this.abandonReview(run, m, lastText);
-      if (m.role !== "collector" || this.paused.has(m.id)) return;
+      if (m.role !== "collector") return;
       const t = heldBy(run, m.id);
       if (!t) return;
       if (!t.nudged) {
@@ -400,8 +441,110 @@ export class Desk {
     });
     await this.dispatch(runId);
   }
+  private membership(threadId: string) {
+    const id = this.store.forThread(threadId);
+    if (!id) return null;
+    const run = this.store.get(id);
+    const member = run.members.find((m) => m.threadId === threadId);
+    return member ? { run, member } : null;
+  }
+
+  async capacityReached(threadId: string, detail: string) {
+    const who = this.membership(threadId);
+    if (!who || gone(who.member) || who.member.paused === "capacity") return;
+    this.pauseMember(who.run, who.member, "capacity", detail);
+    try {
+      await this.interrupt(who.run.id, who.member.id);
+    } finally {
+      await this.dispatch(who.run.id);
+    }
+  }
+
+  async checkCapacity(threadId: string, signal?: AbortSignal) {
+    const who = this.membership(threadId);
+    if (!who || who.member.paused || gone(who.member)) return;
+    const timeout = AbortSignal.timeout(10_000);
+    const detail = await readCapacity(this.bb, threadId, signal ? AbortSignal.any([signal, timeout]) : timeout);
+    if (!detail || signal?.aborted) return;
+    if (this.membership(threadId)?.member.resumedAt !== who.member.resumedAt) return;
+    await this.capacityReached(threadId, detail);
+  }
+
+  async checkManualStop(threadId: string, signal?: AbortSignal): Promise<boolean> {
+    const before = this.membership(threadId);
+    if (!before || gone(before.member)) return false;
+    if (before.member.paused) return true;
+    const [latest] = await this.bb.sdk.threads.events.list({
+      threadId,
+      types: ["system/thread/interrupted", "client/turn/requested", "turn/started"],
+      order: "desc",
+      limit: "1",
+      signal: signal ?? AbortSignal.timeout(10_000),
+    });
+    if (
+      latest?.type !== "system/thread/interrupted" ||
+      latest.data.reason !== "manual-stop" ||
+      signal?.aborted
+    ) return false;
+    // A direction can resume the member before BB has dispatched its turn.
+    // A reload or delayed idle event must not reapply the old interruption.
+    const who = this.membership(threadId);
+    if (!who || gone(who.member)) return false;
+    if (who.member.paused) return true;
+    if (
+      who.member.observedAt !== before.member.observedAt ||
+      latest.createdAt < (who.member.resumedAt ?? 0)
+    ) return false;
+    this.pauseMember(who.run, who.member, "manual", "Paused by researcher.");
+    await this.cancelAutomaticWakes(threadId);
+    return true;
+  }
+
+  async cancelAutomaticWake(entry: QueuedMessage) {
+    if (entry.payload.kind !== "retry" && !entry.systemNotice?.kind.startsWith("child-")) return;
+    const { threadId, id: queuedMessageId } = entry;
+    if (!this.membership(threadId)?.member.paused) return;
+    // Queue deletion has no SDK signal parameter. Bound our wait so the
+    // researcher can retry Stop even if the host never acknowledges deletion.
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    try {
+      await Promise.race([
+        this.bb.sdk.threads.queuedMessages.delete({ threadId, queuedMessageId }),
+        new Promise<never>((_, reject) => {
+          timer = setTimeout(() => reject(new Error("Retry cancellation timed out.")), 10_000);
+        }),
+      ]);
+    } catch (error) {
+      // Stop and the queue listener may observe the same retry.
+      if ((error as {status?: number})?.status !== 404) throw error;
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
+  async cancelAutomaticWakes(threadId: string) {
+    const rows = await this.bb.sdk.threads.queue.list({
+      threadId, signal: AbortSignal.timeout(10_000),
+    });
+    await Promise.all(rows.map((row) => this.cancelAutomaticWake(row)));
+  }
+
+  async failed(threadId: string, reason: string) {
+    const detail = capacityText(reason);
+    if (detail) return this.capacityReached(threadId, detail);
+    try {
+      await this.checkCapacity(threadId);
+    } catch (error) {
+      // A failed history read must still release the ticket, without sending
+      // the errored worker more work before its failure can be classified.
+      await this.ended(threadId, reason, false);
+      throw error;
+    }
+    await this.ended(threadId, reason);
+  }
+
   // A member's thread failed, was archived, or was deleted.
-  async ended(threadId: string, reason: string) {
+  async ended(threadId: string, reason: string, dispatch = true) {
     const runId = this.store.forThread(threadId);
     if (!runId) return;
     await this.serial(runId, async () => {
@@ -411,7 +554,7 @@ export class Desk {
       if (m.role === "reviewer") return this.abandonReview(run, m, reason);
       if (release(run, m.id, reason)) this.store.save(run);
     });
-    await this.dispatch(runId);
+    if (dispatch) await this.dispatch(runId);
   }
   private abandonReview(run: Run, m: Member, text: string) {
     const r = findLast(run.reviews, (r) => r.memberId === m.id && !r.completedAt,
@@ -424,6 +567,7 @@ export class Desk {
     run.status = "open";
     record(run, "Final review round " + r.round + " ended without a verdict");
     this.store.save(run);
+    return true;
   }
 
   async projectDefaults(projectId: string): Promise<Execution | null> {
@@ -619,7 +763,9 @@ export class Desk {
       a?.providerId === b?.providerId &&
       a?.model === b?.model &&
       a?.reasoningLevel === b?.reasoningLevel;
-    const previous = findLast(fresh.members, (m) => m.role === "reviewer" && !gone(m) && same(m.execution, pick.execution),
+    const previous = findLast(
+      fresh.members,
+      (m) => m.role === "reviewer" && !m.paused && !gone(m) && same(m.execution, pick.execution),
     );
     let memberId: string | null = null;
     try {
@@ -649,6 +795,11 @@ export class Desk {
     }
     const saved = this.store.get(runId);
     saved.reviews.find((x) => x.round === r.round)!.memberId = memberId;
+    const reviewer = target(saved, memberId);
+    if (reviewer.paused) {
+      this.abandonReview(saved, reviewer, reviewer.detail);
+      throw new Error("The final reviewer paused. " + reviewer.detail);
+    }
     this.store.save(saved);
     return {
       status: "review" as const,
@@ -708,8 +859,9 @@ export class Desk {
       thread.originPluginId !== this.bb.pluginId ||
       (m.threadId && m.threadId !== thread.id)
     )
-      return;
-    if (thread.updatedAt < m.observedAt) return;
+      return false;
+    if (thread.updatedAt < m.observedAt) return false;
+    if (m.paused) detail = undefined;
     const state = thread.deletedAt
       ? "deleted"
       : thread.archivedAt
@@ -718,16 +870,19 @@ export class Desk {
     if (
       m.state === state &&
       m.threadId === thread.id &&
+      m.providerId === thread.providerId &&
       (!detail || detail === m.detail)
     )
-      return;
+      return true;
     m.threadId = thread.id;
+    m.providerId = thread.providerId;
     m.observedAt = thread.updatedAt;
     if (m.state !== state)
       record(run, workerName(run, m) + " · " + state);
     m.state = state;
     if (detail) m.detail = detail.slice(0, 1800);
     this.store.save(run);
+    return true;
   }
   async identify(threadId: string) {
     let id = this.store.forThread(threadId);
@@ -758,6 +913,8 @@ export class Desk {
       m = target(run, memberId);
     if (!m.threadId || ["archived", "deleted"].includes(m.state))
       throw new Error("This thread is unavailable.");
+    if (this.interrupts.has(memberId))
+      throw new Error("BB is still processing the stop request. Try again once it finishes.");
     const waking = !active(m);
     if (
       waking &&
@@ -769,11 +926,18 @@ export class Desk {
         "Wait for a worker slot before resuming this worker.",
       );
     const previousState = m.state,
+      previousPause = m.paused,
+      previousResume = m.resumedAt,
+      previousDetail = m.detail,
       previousStatus = run.status;
     if (waking) m.state = "pending";
     // A direction to the lead reopens a published investigation.
     if (run.status === "published") run.status = "open";
-    this.paused.delete(m.id);
+    if (m.paused) {
+      m.resumedAt = Date.now();
+      m.detail = "";
+      delete m.paused;
+    }
     this.store.save(run);
     try {
       const result = await this.bb.sdk.threads.send({
@@ -791,6 +955,11 @@ export class Desk {
     } catch (error) {
       const fresh = this.store.get(runId),
         member = target(fresh, memberId);
+      if (!member.paused && previousPause) {
+        member.paused = previousPause;
+        member.resumedAt = previousResume;
+        member.detail = previousDetail;
+      }
       if (
         waking &&
         member.state === "pending" &&
@@ -803,20 +972,96 @@ export class Desk {
       throw error;
     }
   }
-  async stop(runId: string, memberId: string) {
+  // Commit the assignment cleanup before waiting for BB's interrupt. An
+  // unreachable worker cannot claim another ticket, including after reload.
+  pauseMember(
+    run: Run,
+    m: Member,
+    reason: NonNullable<Member["paused"]>,
+    detail: string,
+  ) {
+    if (m.paused === "capacity" && reason === "manual") return;
+    if (m.paused !== reason) record(run, workerName(run, m) + " · " + detail);
+    m.paused = reason;
+    m.detail = detail.slice(0, 1800);
+    release(run, m.id, detail);
+    if (m.role === "reviewer" && this.abandonReview(run, m, detail)) return;
+    this.store.save(run);
+  }
+  async interrupt(runId: string, memberId: string) {
     const m = target(this.store.get(runId), memberId);
     if (!m.threadId) throw new Error("This assignment has no thread yet.");
-    this.paused.add(m.id);
-    const result = await this.bb.sdk.threads.stop({ threadId: m.threadId });
-    const thread = await this.bb.sdk.threads.get({ threadId: m.threadId });
-    this.observe(runId, m.id, thread, "Stopped by researcher.");
+    const existing = this.interrupts.get(memberId);
+    if (existing) return existing;
+    const threadId = m.threadId;
+    const attempt = (async () => {
+      const [stopped, cancelled] = await Promise.allSettled([
+        this.bb.sdk.threads.stop({
+          threadId,
+          signal: AbortSignal.timeout(30_000),
+        }),
+        this.cancelAutomaticWakes(threadId),
+      ]);
+      if (stopped.status === "rejected")
+        throw new Error(
+          "Assignment paused. BB could not confirm the thread stopped. Try Stop again. " +
+            messageOf(stopped.reason),
+        );
+      // Use BB's stop response directly. A second get could fail after a
+      // successful stop or report an older view than a lifecycle event.
+      const run = this.store.get(runId),
+        member = target(run, memberId);
+      if (
+        member.paused &&
+        member.observedAt === m.observedAt &&
+        member.state !== "archived" &&
+        member.state !== "deleted"
+      ) {
+        member.state = stopped.value.status;
+        this.store.save(run);
+      }
+      if (cancelled.status === "rejected")
+        throw new Error(
+          "Assignment paused. BB could not clear queued retries. Try Stop again. " +
+            messageOf(cancelled.reason),
+        );
+      return stopped.value.status;
+    })();
+    this.interrupts.set(memberId, attempt);
+    try {
+      return await attempt;
+    } finally {
+      this.interrupts.delete(memberId);
+    }
+  }
+  async stop(runId: string, memberId: string) {
     const run = this.store.get(runId);
-    if (release(run, m.id, "worker stopped by the researcher"))
-      this.store.save(run);
-    await this.dispatch(runId);
-    return result.status;
+    const m = target(run, memberId);
+    if (!m.threadId) throw new Error("This assignment has no thread yet.");
+    if (m.state === "archived" || m.state === "deleted")
+      throw new Error("This thread is unavailable.");
+    this.pauseMember(run, m, "manual", "Paused by researcher.");
+    try {
+      return await this.interrupt(runId, memberId);
+    } finally {
+      void this.dispatch(runId).catch((e) =>
+        this.bb.log.warn("Board dispatch failed: " + messageOf(e)),
+      );
+    }
   }
   async reconcile(signal: AbortSignal) {
+    this.reconciling = true;
+    try {
+      await this.recoverThreads(signal);
+    } finally {
+      this.reconciling = false;
+    }
+    for (const r of this.store.list())
+      if (r.status === "open" && !signal.aborted)
+        await this.dispatch(r.id);
+  }
+
+  private async recoverThreads(signal: AbortSignal) {
     // BB does not replay events missed while unloaded. Metadata also recovers
     // spawns that succeeded just before a process restart.
     const before = this.store.list().flatMap((r) =>
@@ -846,6 +1091,22 @@ export class Desk {
               .members.find((m) => m.threadId === t.id)!;
             this.observe(id, m.id, t);
           } else await this.discover(t);
+          if (t.archivedAt || t.deletedAt) continue;
+          const who = this.membership(t.id);
+          if (!who) continue;
+          try {
+            if (who.member.paused) {
+              if (["active", "pending", "starting", "stopping", "error"].includes(t.status))
+                await this.interrupt(who.run.id, who.member.id);
+              else await this.cancelAutomaticWakes(t.id);
+            } else if (who.run.status !== "published" || t.status !== "idle") {
+              if (!await this.checkManualStop(t.id, signal))
+                await this.checkCapacity(t.id, signal);
+            }
+          } catch (error) {
+            signal.throwIfAborted();
+            this.bb.log.warn("Could not reconcile thread " + t.id + ": " + messageOf(error));
+          }
         }
         if (page.length < 100) break;
       }
@@ -871,8 +1132,5 @@ export class Desk {
       release(run, m.id, m.detail);
       this.store.save(run);
     }
-    for (const r of this.store.list())
-      if (r.status === "open" && !signal.aborted)
-        await this.dispatch(r.id).catch(() => {});
   }
 }

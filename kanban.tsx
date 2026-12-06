@@ -14,6 +14,7 @@ import {
   contract,
   labOf,
   memberLabel,
+  memberStatus,
   type Board,
   type Browse,
   type Execution,
@@ -189,7 +190,7 @@ function WorkerChip({ board, member }: { board: Board; member: Member }) {
   return (
     <span
       className="inline-flex items-center gap-1 rounded-full bg-muted px-1.5 py-0.5 text-[10px] font-medium"
-      title={label + " · " + member.state}
+      title={label + " · " + memberStatus(member)}
     >
       {member.execution && (
         <ProviderGlyph id={member.execution.providerId} className="size-3" />
@@ -964,6 +965,7 @@ export function ThreadHeaderRow({ threadId }: { threadId: string }) {
             {open ? "▾" : "▸"} Board
           </button>
           <BoardSummary board={board} />
+          {me.paused && <span className="text-xs">{memberStatus(me)}</span>}
           <div className="ml-auto hidden w-32 sm:block">
             <ProgressBar board={board} />
           </div>
@@ -983,7 +985,8 @@ export function ThreadHeaderRow({ threadId }: { threadId: string }) {
         <span className="font-semibold uppercase tracking-wide text-muted-foreground">
           Final review
         </span>
-        {r && (
+        {me.paused && <span>{memberStatus(me)}</span>}
+        {r && !me.paused && (
           <span className="text-muted-foreground">
             round {r.round} · {r.lab} reviewing {r.leadLab}
           </span>
@@ -1010,7 +1013,7 @@ function WorkerStrip({
   browse?: Browse;
 }) {
   const http = useHttp();
-  const live = browse && (browse.status === "running" || ticket);
+  const live = !me.paused && browse && (browse.status === "running" || ticket);
   return (
     <div className="flex items-center gap-2.5 border-b border-border bg-muted/20 px-3 py-1.5 text-[11px]">
       <span className="shrink-0 font-semibold uppercase tracking-wide text-muted-foreground">
@@ -1022,7 +1025,9 @@ function WorkerStrip({
           {ticket.title}
         </span>
       ) : (
-        <span className="text-muted-foreground">Waiting for tickets</span>
+        <span className="text-muted-foreground">
+          {me.paused ? memberStatus(me) : "Waiting for tickets"}
+        </span>
       )}
       {live && browse && (
         <span className="ml-auto flex min-w-0 items-center gap-1.5 text-sky-700 dark:text-sky-300">

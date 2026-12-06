@@ -14,6 +14,7 @@ import {
   contract,
   labOf,
   memberLabel,
+  memberStatus,
   type Execution,
   type Team,
   type Run,
@@ -150,7 +151,8 @@ function Row({
 function Direct({ run, initial }: { run: Run; initial?: string }) {
   const rpc = useRpc<typeof contract>(),
     nav = useBbNavigate(),
-    { pending, error, act } = useAction();
+    { pending, error, act } = useAction(),
+    stop = useAction();
   const [choice, setChoice] = useState(initial || run.members[0]?.id || ""),
     [message, setMessage] = useState(""),
     [notice, setNotice] = useState("");
@@ -192,6 +194,11 @@ function Direct({ run, initial }: { run: Run; initial?: string }) {
           ))}
         </select>
       </label>
+      {selected.paused && available && (
+        <p className="mb-2 text-xs text-muted-foreground">
+          {memberStatus(selected)}. Send a direction to resume.
+        </p>
+      )}
       <form onSubmit={send} className="space-y-2">
         <textarea
           aria-label="Research direction"
@@ -229,7 +236,7 @@ function Direct({ run, initial }: { run: Run; initial?: string }) {
           size="sm"
           type="submit"
           className="w-full"
-          disabled={pending || !available || !message.trim()}
+          disabled={pending || stop.pending || !available || !message.trim()}
         >
           <Icon name="Sent" />
           Send direction
@@ -245,25 +252,29 @@ function Direct({ run, initial }: { run: Run; initial?: string }) {
             Open thread <Icon name="ArrowUpRight" />
           </Button>
         )}
-        {available &&
-          ["active", "starting", "pending"].includes(selected.state) && (
-            <Button
-              variant="ghost"
-              size="sm"
-              disabled={pending}
-              onClick={() =>
-                void act(async () => {
-                  const state = await rpc.call("stop", {
-                    runId: run.id,
-                    memberId: selected.id,
-                  });
-                  setNotice("Thread status · " + state);
-                })
-              }
-            >
-              Stop
-            </Button>
-          )}
+        {available && (
+          <Button
+            variant="ghost"
+            size="sm"
+            disabled={stop.pending}
+            onClick={() =>
+              void stop.act(async () => {
+                setNotice("");
+                const state = await rpc.call("stop", {
+                  runId: run.id,
+                  memberId: selected.id,
+                });
+                setNotice(
+                  state === "stopping"
+                    ? "Assignment paused. BB is still stopping the thread. You can retry Stop."
+                    : "Assignment paused. BB thread status · " + state,
+                );
+              })
+            }
+          >
+            Stop
+          </Button>
+        )}
         {!selected.threadId && selected.state === "failed" && (
           <Button
             variant="outline"
@@ -284,7 +295,7 @@ function Direct({ run, initial }: { run: Run; initial?: string }) {
           {notice}
         </p>
       )}
-      <ErrorText text={error} />
+      <ErrorText text={stop.error || error} />
     </div>
   );
 }
@@ -788,7 +799,7 @@ function Assignments({ run }: { run: Run }) {
                 </button>
                 <ExecutionBadge execution={m.execution} />
               </div>
-              <State state={m.state} />
+              <State state={memberStatus(m)} />
             </div>
             {m.detail && (
               <details className="ml-6 mt-1 text-xs text-muted-foreground">

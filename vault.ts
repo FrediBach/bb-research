@@ -10,6 +10,7 @@ import { randomUUID } from "node:crypto";
 import { dirname, join } from "node:path";
 import {
   COLUMNS,
+  memberStatus,
   sourceTitle,
   type Member,
   type Run,
@@ -169,7 +170,7 @@ export function exportVault(
         (illustrated.length ? " · [[Image gallery]]" : ""),
       "",
       "## Assignments",
-      ...run.members.map((m) => "- " + memberLink(m) + " · " + m.state),
+      ...run.members.map((m) => "- " + memberLink(m) + " · " + memberStatus(m)),
       "",
       "## Topics",
       ...topics.map((t) => "- #" + t),
@@ -346,7 +347,7 @@ export function exportVault(
       {
         tags: ["research/assignment"],
         role: m.role,
-        status: m.state,
+        status: memberStatus(m),
         thread: m.threadId ?? "",
       },
       [

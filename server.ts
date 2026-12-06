@@ -25,6 +25,7 @@ import { readPage, searchWeb } from "./browser";
 import { downloadImage } from "./media";
 import { record, Store } from "./store";
 import { Desk, describeExecution, target } from "./orchestration";
+import { capacityFailure } from "./capacity";
 import {
   beginBrowse,
   boardDirective,
@@ -196,6 +197,7 @@ export default function plugin(bb: BbPluginApi) {
             : "automatic (different lab)"),
       );
       store.save(run);
+      dispatch(runId);
       return run.team;
     },
     projects: async () =>
@@ -262,6 +264,8 @@ export default function plugin(bb: BbPluginApi) {
       // Other workers may have committed notes while identity was resolving.
       const current = store.get(identity.run.id);
       const who = { run: current, member: target(current, identity.member.id) };
+      if (who.member.paused && name !== "research_status")
+        throw new Error("This assignment is paused. Resume it from the research desk.");
       if (!roles.includes(who.member.role))
         throw new Error(
           "This tool is for the " +
@@ -324,6 +328,7 @@ export default function plugin(bb: BbPluginApi) {
         name: workerName(run, m),
         role: m.role,
         state: m.state,
+        paused: m.paused,
         execution: describeExecution(m.execution),
       })),
       draft: run.draft,
@@ -401,8 +406,11 @@ export default function plugin(bb: BbPluginApi) {
     ["lead"],
     { pending: "Directing a worker", completed: "Directed a worker" },
     ({ memberId, message }, { run }) => {
-      if (target(run, memberId).role !== "collector")
+      const worker = target(run, memberId);
+      if (worker.role !== "collector")
         throw new Error("Choose a worker.");
+      if (worker.paused)
+        throw new Error("This worker is paused. The researcher can resume it from the desk.");
       return desk.steer(run.id, memberId, message);
     },
   );
@@ -680,37 +688,64 @@ export default function plugin(bb: BbPluginApi) {
     const id = store.forThread(t.id);
     if (id) {
       const m = store.get(id).members.find((m) => m.threadId === t.id)!;
-      desk.observe(id, m.id, t, detail);
+      if (desk.observe(id, m.id, t, detail)) return { id, m };
     }
   };
   const later = (p: Promise<unknown>) =>
     void p.catch((e) => bb.log.warn("Board update failed: " + String(e)));
-  bb.events.on("thread.active", ({ thread }) => observe(thread));
+  bb.events.on("thread.active", ({ thread }) => {
+    const who = observe(thread);
+    if (who?.m.paused) later(desk.interrupt(who.id, who.m.id));
+  });
   bb.events.on("thread.idle", ({ thread, lastAssistantText }) => {
-    observe(thread, lastAssistantText ?? undefined);
+    if (!observe(thread, lastAssistantText ?? undefined)) return;
     later(desk.settled(thread.id, lastAssistantText ?? ""));
   });
   bb.events.on("thread.failed", ({ thread, error }) => {
-    observe(thread, error ?? "Thread failed");
-    later(desk.ended(thread.id, error ?? "thread failed"));
+    if (observe(thread, error ?? "Thread failed"))
+      later(desk.failed(thread.id, error ?? "thread failed"));
+  });
+  bb.events.on("turn.failed", (failure) => {
+    const detail = capacityFailure(failure);
+    if (detail) later(desk.capacityReached(failure.threadId, detail));
+  });
+  bb.events.on("message.queued", ({ entry }) => {
+    later(desk.cancelAutomaticWake(entry));
   });
   bb.events.on("thread.archived", ({ thread }) => {
     observe(thread);
     later(desk.ended(thread.id, "thread archived"));
   });
-  bb.events.on("thread.unarchived", ({ thread }) => observe(thread));
+  bb.events.on("thread.unarchived", ({ thread }) => { observe(thread); });
   bb.events.on("thread.deleted", ({ thread }) => {
     observe({ ...thread, deletedAt: thread.deletedAt || Date.now() });
     later(desk.ended(thread.id, "thread deleted"));
   });
   bb.background.service("recover-investigations", {
     async start(signal) {
-      store.recoverExports();
-      await desk.reconcile(signal);
-      if (!signal.aborted)
-        await new Promise<void>((resolve) =>
-          signal.addEventListener("abort", () => resolve(), { once: true }),
-        );
+      // Providers can announce a blocked window while BB still reports an
+      // active turn. Inspect only updates that can change capacity.
+      const unsubscribe = bb.sdk.subscribe({
+        event: "thread:changed",
+        callback: ({ id, metadata }) => {
+          if (!id) return;
+          if (metadata?.eventTypes?.includes("system/thread/interrupted"))
+            later(desk.checkManualStop(id, signal));
+          if (metadata?.eventTypes?.some((type) =>
+            type === "provider/rateLimits/updated" || type === "provider/error"))
+            later(desk.checkCapacity(id, signal));
+        },
+      });
+      try {
+        store.recoverExports();
+        await desk.reconcile(signal);
+        if (!signal.aborted)
+          await new Promise<void>((resolve) =>
+            signal.addEventListener("abort", () => resolve(), { once: true }),
+          );
+      } finally {
+        unsubscribe();
+      }
     },
   });
 

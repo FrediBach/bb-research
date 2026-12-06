@@ -10,7 +10,9 @@ import { join } from "node:path";
 import { afterEach, expect, it, vi } from "vitest";
 import {
   createFakePluginHost,
+  makeQueueEntry,
   makeThreadResponse,
+  makeTurnFailedEvent,
 } from "@get-bb/plugin-sdk/testing";
 import plugin from "../server";
 import { readPage } from "../browser";
@@ -53,6 +55,8 @@ function setup() {
   harness.sdk.stub("threads.get", async ({ threadId }) =>
     threads.get(threadId)!,
   );
+  harness.sdk.stub("threads.queue.list", async () => []);
+  harness.sdk.stub("threads.events.list", async () => []);
   harness.sdk.stub("threads.send", async () => ({
     ok: true,
     delivery: "sent",
@@ -393,6 +397,239 @@ it("returns a failed worker's ticket to the backlog and starts a replacement", a
   expect((await tool("t2", "research_claim", {})).ticket.id).toBe("T-1");
 });
 
+it("pauses a capacity-limited worker once and cancels its existing and late retries", async () => {
+  const { joined, harness, threads, start, get, tool } = setup();
+  const id = await start();
+  await tool("t0", "research_tickets_create", {
+    tickets: [{ title: "Data", description: "Find data." }],
+  });
+  await joined("t1");
+  await tool("t1", "research_claim", {});
+
+  const errorInfo = { category: "rate-limit" as const, providerCode: "rate_limit_event", httpStatusCode: 429 };
+  harness.sdk.stub("threads.events.list", async ({ types }: { types: string[] }) =>
+    types.includes("provider/error") ? [{
+      type: "provider/error", seq: 3, data: { message: "Provider error", errorInfo },
+    }] : []);
+  const retry = makeQueueEntry({
+    id: "existing-retry", threadId: "t1", originPluginId: null,
+    payload: { kind: "retry", attempt: 2, reason: "Rate limited", retryOfTurnRequestId: "req-1" },
+  });
+  const userMessage = makeQueueEntry({ id: "user-message", threadId: "t1", originPluginId: null });
+  const childNotice = makeQueueEntry({ id: "notice", threadId: "t1",
+    systemNotice: { kind: "child-outcome-batch", subject: null } });
+  const queue = new Map([retry, childNotice, userMessage].map((row) => [row.id, row]));
+  harness.sdk.stub("threads.queue.list", async () => [...queue.values()]);
+  harness.sdk.stub("threads.queuedMessages.delete", async ({ queuedMessageId }) => {
+    expect(queue.delete(queuedMessageId)).toBe(true);
+    return { ok: true };
+  });
+  harness.sdk.stub("threads.stop", async () => ({ ok: true, status: "idle" }));
+
+  await harness.behavior.emitThreadEvent("thread.failed", {
+    thread: { ...threads.get("t1")!, status: "error", updatedAt: 10 },
+    error: "Provider error",
+  });
+  await vi.waitFor(async () => expect((await get(id)).members[1])
+    .toMatchObject({ paused: "capacity", state: "idle" }));
+  expect([...queue.keys()]).toEqual(["user-message"]);
+  await harness.behavior.emitThreadEvent("turn.failed", makeTurnFailedEvent({ threadId: "t1", errorInfo }));
+  await harness.behavior.emitThreadEvent("thread.idle", {
+    thread: { ...threads.get("t1")!, status: "idle", updatedAt: 11 }, lastAssistantText: null,
+  });
+  const lateRetry = { ...retry, id: "late-retry" };
+  queue.set(lateRetry.id, lateRetry);
+  await harness.behavior.emitThreadEvent("message.queued", { entry: lateRetry });
+  await harness.behavior.emitThreadEvent("message.queued", { entry: userMessage });
+  await vi.waitFor(() => expect([...queue.keys()]).toEqual(["user-message"]));
+  const run = await get(id);
+  expect(run.tickets[0].status).toBe("todo");
+  expect(run.tickets[0].events.filter((e) => e.kind === "released")).toHaveLength(1);
+  expect(harness.sdk.callsTo("threads.stop")).toHaveLength(1);
+  expect(harness.sdk.callsTo("threads.queuedMessages.delete")).toHaveLength(3);
+  expect(harness.sdk.callsTo("threads.send")).toHaveLength(0);
+  expect(harness.sdk.callsTo("threads.spawn")).toHaveLength(2);
+});
+
+it("recovers an active capacity-limited worker on reload before dispatching more work", async () => {
+  const { joined, harness, threads, start, tool } = setup();
+  const id = await start();
+  await tool("t0", "research_tickets_create", {
+    tickets: [{ title: "Data", description: "Find data." }],
+  });
+  await joined("t1");
+  await tool("t1", "research_claim", {});
+  const next = await harness.lifecycle.reload(plugin);
+  const { sdk, behavior } = next.harness;
+  sdk.stub("subscribe", () => () => {});
+  sdk.stub("threads.list", async ({ archived }) => archived ? [] : [...threads.values()]);
+  sdk.stub("threads.events.list", async ({ threadId, types }: { threadId: string; types: string[] }) => {
+    if (threadId !== "t1") return [];
+    if (types.includes("provider/rateLimits/updated")) return [{
+      type: "provider/rateLimits/updated", seq: 12,
+      data: { rateLimits: {
+        status: "blocked", kind: "subscription-window",
+        windows: [{ status: "blocked", label: "Five-hour limit", resetsAtMs: Date.now() + 3600_000 }],
+      } },
+    }];
+    return [{ type: "turn/started", seq: 100 }];
+  });
+  sdk.stub("threads.stop", async () => ({ ok: true, status: "idle" }));
+  sdk.stub("threads.queue.list", async () => []);
+  const service = behavior.runService("recover-investigations");
+  try {
+    await vi.waitFor(async () => {
+      const run = await behavior.callRpc("run", { id }) as Run;
+      expect(run.members[1]).toMatchObject({ state: "idle", paused: "capacity", detail: expect.stringContaining("Five-hour") });
+      expect(run.tickets[0].status).toBe("todo");
+      expect(sdk.callsTo("threads.list")).toHaveLength(2);
+    });
+    expect(sdk.callsTo("threads.stop")).toHaveLength(1);
+    expect(sdk.callsTo("threads.send")).toHaveLength(0);
+    expect(sdk.callsTo("threads.spawn")).toHaveLength(0);
+  } finally {
+    service.controller.abort();
+    await service.done;
+  }
+  const reloaded = await next.harness.lifecycle.reload(plugin);
+  try {
+    const run = await reloaded.harness.behavior.callRpc("run", { id }) as Run;
+    expect(run.members).toHaveLength(2);
+    expect(run.members[1].paused).toBe("capacity");
+  } finally {
+    await reloaded.harness.lifecycle.dispose();
+  }
+});
+
+it("interrupts an active worker on a live quota update and can dispatch on a different provider", async () => {
+  const { harness, threads, joined, start, get, rpc, tool } = setup();
+  const id = await start();
+  await tool("t0", "research_tickets_create", {
+    tickets: [{ title: "Data", description: "Find data." }],
+  });
+  await joined("t1");
+  await tool("t1", "research_claim", {});
+  type Update = { id: string; metadata: { eventTypes: string[] } };
+  let update!: (event: Update) => void;
+  harness.sdk.stub("subscribe", ({ callback }: { callback: typeof update }) => {
+    update = callback;
+    return () => {};
+  });
+  harness.sdk.stub("threads.list", async ({ archived }) => archived ? [] : [...threads.values()]);
+  harness.sdk.stub("threads.stop", async () => ({ ok: true, status: "idle" }));
+  const service = harness.behavior.runService("recover-investigations");
+  try {
+    await vi.waitFor(() => expect(harness.sdk.callsTo("threads.list")).toHaveLength(2));
+    harness.sdk.stub("threads.events.list", async ({ types }: { types: string[] }) =>
+      types.includes("provider/rateLimits/updated") ? [{
+        seq: 10, type: "provider/rateLimits/updated",
+        data: { rateLimits: { status: "blocked", windows: [] } },
+      }] : []);
+    update({ id: "t1", metadata: { eventTypes: ["provider/rateLimits/updated"] } });
+    await vi.waitFor(async () =>
+      expect((await get(id)).members[1]).toMatchObject({ paused: "capacity", state: "idle" }));
+    expect(threads.size).toBe(2);
+    await rpc("configure", { runId: id, team: { lead: null, worker: claude, reviewer: null } });
+    await joined("t2");
+    expect(harness.sdk.callsTo("threads.spawn").at(-1)?.[0]).toMatchObject({ providerId: "claude-code" });
+    expect((await tool("t2", "research_claim", {})).ticket.id).toBe("T-1");
+  } finally {
+    service.controller.abort();
+    await service.done;
+  }
+});
+
+it("releases a manually stopped worker before BB confirms the interrupt and allows another stop", async () => {
+  const { joined, harness, threads, rpc, start, get, tool } = setup(),
+    id = await start();
+  await tool("t0", "research_tickets_create", {
+    tickets: [{ title: "Data", description: "Find data." }],
+  });
+  await joined("t1");
+  await tool("t1", "research_claim", {});
+  const worker = (await get(id)).members[1];
+  let rejectStop!: (error: Error) => void;
+  harness.sdk.stub("threads.stop", () =>
+    new Promise((_resolve, reject) => { rejectStop = reject; }),
+  );
+  const stopped = rpc("stop", { runId: id, memberId: worker.id });
+  await vi.waitFor(() => expect(rejectStop).toBeDefined());
+  expect((await get(id)).tickets[0].status).toBe("todo");
+  await expect(tool("t1", "research_claim", {})).rejects.toThrow(/paused/);
+  const failed = expect(stopped).rejects.toThrow(/Try Stop again/);
+  rejectStop(new Error("machine disconnected"));
+  await failed;
+  await harness.behavior.emitThreadEvent("thread.idle", {
+    thread: { ...threads.get("t1")!, status: "idle", updatedAt: 20 },
+    lastAssistantText: null,
+  });
+  expect(harness.sdk.callsTo("threads.send")).toHaveLength(0);
+  expect((await get(id)).members[1].paused).toBe("manual");
+
+  harness.sdk.stub("threads.stop", async () => ({ ok: true, status: "idle" }));
+  const lookups = harness.sdk.callsTo("threads.get").length;
+  expect(await rpc("stop", { runId: id, memberId: worker.id })).toBe("idle");
+  expect(harness.sdk.callsTo("threads.get")).toHaveLength(lookups);
+  expect(harness.sdk.callsTo("threads.spawn")).toHaveLength(2);
+  const next = await harness.lifecycle.reload(plugin);
+  try {
+    const run = await next.harness.behavior.callRpc("run", { id }) as Run;
+    expect(run.members[1]).toMatchObject({ paused: "manual", state: "idle" });
+  } finally {
+    await next.harness.lifecycle.dispose();
+  }
+});
+
+it("restores a manual pause if a direction fails and resumes on successful delivery", async () => {
+  const { harness, rpc, start, get, tool } = setup(), id = await start();
+  const memberId = (await get(id)).members[0].id;
+  harness.sdk.stub("threads.stop", async () => ({ ok: true, status: "stopping" }));
+  expect(await rpc("stop", { runId: id, memberId })).toBe("stopping");
+  harness.sdk.stub("threads.send", async () => { throw new Error("offline"); });
+  const inputs = { runId: id, memberId, message: "Resume the investigation." };
+  await expect(rpc("steer", inputs)).rejects.toThrow("offline");
+  expect((await get(id)).members[0]).toMatchObject({ paused: "manual", state: "stopping" });
+  harness.sdk.stub("threads.send", async () => ({
+    ok: true, delivery: "sent", messageSequence: null,
+  }));
+  await rpc("steer", inputs);
+  expect((await get(id)).members[0].paused).toBeUndefined();
+  await expect(tool("t0", "research_status", {})).resolves.toBeTruthy();
+});
+
+it("honors a manual BB thread interruption without a second interrupt or a worker nudge", async () => {
+  const { joined, harness, threads, start, get, tool } = setup(),
+    id = await start();
+  await tool("t0", "research_tickets_create", {
+    tickets: [{ title: "Data", description: "Find data." }],
+  });
+  await joined("t1");
+  await tool("t1", "research_claim", {});
+  harness.sdk.stub("threads.events.list", async (
+    { types, threadId }: { types: string[]; threadId: string },
+  ) =>
+    threadId === "t1" && types.includes("system/thread/interrupted")
+      ? [{
+          type: "system/thread/interrupted",
+          createdAt: 10,
+          seq: 5,
+          data: { reason: "manual-stop" },
+        }]
+      : [],
+  );
+  await harness.behavior.emitThreadEvent("thread.idle", {
+    thread: { ...threads.get("t1")!, status: "idle", updatedAt: 10 },
+    lastAssistantText: "Partial research.",
+  });
+  await vi.waitFor(async () => {
+    const run = await get(id);
+    expect(run.members[1].paused).toBe("manual");
+    expect(run.tickets[0]).toMatchObject({ status: "todo", nudged: false, result: null });
+  });
+  expect(harness.sdk.callsTo("threads.stop")).toHaveLength(0);
+  expect(harness.sdk.callsTo("threads.send")).toHaveLength(0);
+});
+
 it("identifies model labs across harnesses", () => {
   expect(labOf("claude-code", "claude-opus-5-5")).toBe("Anthropic");
   expect(labOf("codex", "gpt-6.2-astra")).toBe("OpenAI");
@@ -429,6 +666,7 @@ it("reconciles missing threads and preserves the vault after reload", async () =
     id = await start();
   const vault = (await get(id)).vault;
   const next = await harness.lifecycle.reload(plugin);
+  next.harness.sdk.stub("subscribe", () => () => {});
   next.harness.sdk.stub("threads.list", async () => []);
   const service = next.harness.behavior.runService("recover-investigations");
   try {
@@ -459,6 +697,7 @@ it("repairs a pending vault export when the plugin restarts", async () => {
   rmSync(unavailable);
   mkdirSync(unavailable);
   const next = await harness.lifecycle.reload(plugin);
+  next.harness.sdk.stub("subscribe", () => () => {});
   next.harness.sdk.stub("threads.list", async () => []);
   const service = next.harness.behavior.runService("recover-investigations");
   try {

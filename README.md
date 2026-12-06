@@ -25,6 +25,8 @@ Open **Research** in BB's navigation. Under Settings → Plugins → Research, o
 7. Open **Synthesis** for the lead's report. Each finding links to its source records. A new direction from the desk reopens a published investigation. The previous synthesis remains readable while the team works on a revision.
 8. In Obsidian, use **Open folder as vault** on the directory shown under **Synthesis**. The vault updates during the investigation.
 
+When a provider reaches a usage limit, Research pauses the affected thread, clears its automatic retries, and returns its unfinished ticket to the backlog. The thread’s latest update includes the reset time when the provider supplies one. After capacity returns, select the thread and choose **Send direction** to resume it. To continue the backlog on another provider, change the worker provider under **Team**. Pauses survive a plugin reload. If BB is still stopping a thread, **Stop** remains available for another attempt.
+
 ### Live views in threads
 
 - **Floating progress widget:** on every screen, a small card lists each running investigation with its phase (Planning, Researching, Synthesizing, Final review), percent of tickets done, column counts, and what each worker is doing. Click a title to open it. Drag the header to move the card, or collapse it to a single line. Investigations that publish while you watch stay listed until you dismiss them. The card is hidden when nothing is running.
